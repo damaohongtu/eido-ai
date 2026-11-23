@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 if TYPE_CHECKING:
@@ -15,6 +16,12 @@ if TYPE_CHECKING:
 
 CLIENT_IDLE_TTL_SEC = 15 * 60.0
 CLIENT_POOL_MAX = 32
+INTERRUPT_TIMEOUT_SEC = 3.0
+logger = logging.getLogger(__name__)
+
+
+class ClaudeCleanupError(RuntimeError):
+    """The native client could not be confirmed closed; do not reuse this lease."""
 
 
 @dataclass
@@ -26,6 +33,7 @@ class ClaudeSessionEntry:
     last_used: float
     busy: bool = True
     stale: bool = False
+    active_task_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -34,6 +42,7 @@ class ClaudeTurn:
     warm_hit: bool = False
     connect_ms: float = 0.0
     healthy: bool = False
+    active_task_ids: set[str] = field(default_factory=set)
 
 
 class ClaudeSessionPool:
@@ -64,6 +73,13 @@ class ClaudeSessionPool:
         except Exception:
             # Closing is best effort during eviction and application shutdown.
             pass
+
+    @staticmethod
+    async def _confirm_disconnect(client: ClaudeSdkSession) -> None:
+        try:
+            await client.disconnect()
+        except Exception as exc:
+            raise ClaudeCleanupError("未能确认原生客户端已停止，会话已锁定") from exc
 
     def _close_later(self, entry: ClaudeSessionEntry) -> None:
         try:
@@ -112,11 +128,33 @@ class ClaudeSessionPool:
             session_id=session_id,
             signature=signature,
         )
-        turn = ClaudeTurn(entry.client.sdk, warm_hit, connect_ms)
+        turn = ClaudeTurn(
+            entry.client.sdk, warm_hit, connect_ms, active_task_ids=entry.active_task_ids
+        )
         try:
             yield turn
+        except (asyncio.CancelledError, GeneratorExit):
+            # Interrupt is only a request. Never reuse the client; awaited teardown
+            # also covers children that have not announced their native ID yet.
+            entry.stale = True
+            await self._stop_native(turn)
+            raise
         finally:
             await self.release(entry, healthy=turn.healthy)
+
+    @staticmethod
+    async def _stop_native(turn: ClaudeTurn) -> None:
+        async def attempt(method: str, *args: str) -> None:
+            try:
+                async with asyncio.timeout(INTERRUPT_TIMEOUT_SEC):
+                    await getattr(turn.client, method)(*args)
+            except Exception:
+                logger.warning("SDK %s 未确认，将关闭原生客户端", method, exc_info=True)
+
+        await asyncio.gather(
+            attempt("interrupt"),
+            *(attempt("stop_task", task_id) for task_id in turn.active_task_ids),
+        )
 
     async def acquire(
         self,
@@ -156,7 +194,13 @@ class ClaudeSessionPool:
 
             started = time.perf_counter()
             client = ClaudeSdkSession(options=options)
-            await client.connect()
+            try:
+                await client.connect()
+            except BaseException:
+                # connect() unwinds a partially started owner task. Rejoin it to
+                # distinguish a failed connect from a failed native disconnect.
+                await self._confirm_disconnect(client)
+                raise
             connect_ms = (time.perf_counter() - started) * 1000
             now = time.monotonic()
             entry = ClaudeSessionEntry(
@@ -181,10 +225,25 @@ class ClaudeSessionPool:
         return entry, False, connect_ms
 
     async def release(self, entry: ClaudeSessionEntry, *, healthy: bool) -> None:
+        if not healthy or entry.stale:
+            entry.stale = True
+
+            # Never cancel an in-progress shutdown (e.g. stop arrives just as a
+            # quota rejection starts closing the client). Keep it busy on failure.
+            async def close_entry() -> None:
+                await self._confirm_disconnect(entry.client)
+                if self._entries.get(entry.key) is entry:
+                    del self._entries[entry.key]
+
+            disconnect = asyncio.create_task(close_entry())
+            try:
+                await asyncio.shield(disconnect)
+            except asyncio.CancelledError:
+                await disconnect
+                raise
+        entry.active_task_ids.clear()
         entry.busy = False
         entry.last_used = time.monotonic()
-        if (not healthy or entry.stale) and self._entries.pop(entry.key, None) is entry:
-            await self._close(entry)
 
     def reset_session(self, session_id: str) -> None:
         for key, entry in list(self._entries.items()):
@@ -217,13 +276,6 @@ class ClaudeSessionPool:
         if not entry or not entry.busy or entry.stale:
             return False
         await entry.client.sdk.query(content)
-        return True
-
-    async def interrupt(self, user_id: str | None, session_id: str) -> bool:
-        entry = self._entries.get(self._key(user_id, session_id))
-        if not entry or not entry.busy or entry.stale:
-            return False
-        await entry.client.sdk.interrupt()
         return True
 
     async def shutdown(self) -> None:

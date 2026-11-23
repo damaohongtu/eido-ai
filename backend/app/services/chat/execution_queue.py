@@ -75,6 +75,13 @@ class ChatExecutionQueue:
                 for index, item in enumerate(self._queues.get(key, ()))
             ]
 
+    def has_pending_assistant(self, user_id: str, session_id: str, assistant_id: str) -> bool:
+        with self._lock:
+            return any(
+                run.assistant_message_id == assistant_id
+                for run in self._queues.get(self._key(user_id, session_id), ())
+            )
+
     def count(self, user_id: str, session_id: str) -> int:
         key = self._key(user_id, session_id)
         with self._lock:
@@ -162,7 +169,7 @@ class ChatExecutionQueue:
 async def _execute_queued_run(run: QueuedChatRun) -> bool:
     """Execute one queued prompt and persist it as a normal conversation turn."""
     from app.services.chat.events import ChatStreamState
-    from app.services.chat.execution_guard import get_chat_execution_guard
+    from app.services.chat.execution_guard import TurnStop, get_chat_execution_guard
     from app.services.chat.session_store import get_chat_session_store
     from app.services.chat.session_workspace import get_session_workspace_manager
     from app.services.claude.runtime import get_claude_runtime
@@ -176,10 +183,15 @@ async def _execute_queued_run(run: QueuedChatRun) -> bool:
 
     guard = get_chat_execution_guard()
     project_id = session.get("project_id")
-    if not guard.try_acquire(run.session_id, project_id=project_id):
+    stop = TurnStop(run.assistant_message_id)
+    if not guard.try_acquire(run.session_id, project_id=project_id, stop=stop):
         return False
 
-    user_extra = {"deliveryMode": run.delivery_mode, "deliveryStatus": "running"}
+    user_extra = {
+        "deliveryMode": run.delivery_mode,
+        "deliveryStatus": "running",
+        "assistantMessageId": run.assistant_message_id,
+    }
     try:
         service = get_claude_runtime()
         project_context = None
@@ -213,6 +225,7 @@ async def _execute_queued_run(run: QueuedChatRun) -> bool:
             project_id=project_id,
             model=run.model,
             runtime_mode=run.runtime_mode,
+            stop=stop,
         ):
             if isinstance(event, dict):
                 state.apply(event)
@@ -233,7 +246,9 @@ async def _execute_queued_run(run: QueuedChatRun) -> bool:
             content=run.content,
             extra={
                 "deliveryMode": run.delivery_mode,
-                "deliveryStatus": "failed" if state.error else "completed",
+                "deliveryStatus": "stopped"
+                if state.stopped
+                else ("failed" if state.error else "completed"),
             },
         )
     except Exception as exc:
@@ -255,7 +270,9 @@ async def _execute_queued_run(run: QueuedChatRun) -> bool:
             extra={},
         )
     finally:
-        guard.release(run.session_id)
+        stop.finish()
+        if not stop.cleanup_failed:
+            guard.release(run.session_id)
     return True
 
 

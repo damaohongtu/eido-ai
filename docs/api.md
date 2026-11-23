@@ -328,6 +328,18 @@ agent cwd 在执行期间被切换到 `.eido/workspaces/<session_id>/`，所有 
 
 正常对话只需提交最新一条 user 消息，历史通过 Claude Code 原生 session 恢复。`model` 可省略，使用服务端默认；传入未配置模型会返回 400。`/chat/control` 的 queue/steer 请求也接受可选 `model`，queue 在轮到执行时应用，steer 追加到当前正在执行的模型。
 
+### 原生子任务与停止当前轮次
+
+Agent 模式允许 Claude Code 按需委派，不保证每轮都会启动子代理。每个委派在当前 assistant 消息内占一条记录，SSE 按 `data.id` 更新，而不是追加重复的消息：
+
+```json
+{"type":"subagent","data":{"id":"tool-call-id","title":"核对资料","status":"completed","summary":"已核对两处引用。"}}
+```
+
+`requested` 仅表示请求调用；`running` 表示已观察到原生执行；`completed`、`failed`、`stopped` 是子任务终态。`summary` 可选，是显示预览，不会再次注入主模型。主回复仍由 Claude Code 自己生成，子任务结束不等于整轮结束。历史消息的 `extra.subagents` 保存最后观察到的状态；若连接中断且子任务终态未获确认，`extra.childStatusUnknown` 为 `true`。后台子任务结束后若未收到主会话续答，返回错误而不发送 `workflow_complete`。
+
+`POST /chat/stop` 接受 `{"session_id":"…","assistant_message_id":"…"}`。只停止当前用户该会话中匹配的活动轮次，不删除排队消息；`stopping` 表示请求已接收，`not_running` 表示目标轮次已不再执行。会话不属于当前用户时返回 404。流中的 `turn_stopped` 或持久化的 `extra.stopped` 才表示已确认停止；`[DONE]`、浏览器断线或切换会话都不是停止回执。已发生的外部操作不会回滚。
+
 ### `GET /chat/models`
 
 返回配置的模型列表，无需启动用户容器：

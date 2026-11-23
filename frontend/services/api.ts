@@ -1,5 +1,8 @@
 import { Message, Skill, ExecutionStep, Tool, Agent, Reference, ScheduledTask, ChatSession, Project, ProjectFile, RuntimeMode } from "../types";
 import { BACKEND_URL, INITIAL_CHAT_STATE, LOGIN_URL } from "../constants";
+import { subagentRows } from '../utils/subagents';
+
+type TurnOutcome = 'completed' | 'failed' | 'stopped' | 'unconfirmed';
 
 export interface LoginProvider {
   id: string;
@@ -150,6 +153,9 @@ export function hydrateSession(detail: PersistedSessionDetail): ChatSession {
     deliveryStatus: m.extra?.deliveryStatus,
     queuePosition: m.extra?.queuePosition,
     streaming: m.extra?.streaming === true,
+    subagents: subagentRows(m.extra?.subagents),
+    stopped: m.extra?.stopped === true,
+    childStatusUnknown: m.extra?.childStatusUnknown === true,
   })) : INITIAL_CHAT_STATE.map((m, i) => ({
     ...m,
     id: `${detail.id}-init-${i}`,
@@ -891,18 +897,11 @@ export class ApiService {
    *
    * sessionId  必填，agent cwd 将切到该会话工作区
    * skillHint  流水线模式下指定本步骤聚焦的技能 ID，拼入 context 传给后端。
-   * signal    用于中断请求，传入 AbortController.signal 可实现用户点击停止。
+   * signal    只释放本地连接；停止执行必须调用 stopChat。
    */
   async streamChat(
     messages: Message[],
-    onChunk: (
-      text: string,
-      thinking: string,
-      steps?: ExecutionStep[],
-      pendingConfirmation?: any,
-      references?: Reference[],
-      workflowMermaid?: string
-    ) => void,
+    onChunk: (update: Partial<Message>) => void,
     sessionId: string,
     assistantMessageId: string,
     context?: string,
@@ -910,19 +909,27 @@ export class ApiService {
     signal?: AbortSignal,
     model?: string,
     runtimeMode?: RuntimeMode
-  ) {
+  ): Promise<TurnOutcome> {
     let fullText = "";
-    let hadError = false;
+    let outcome: TurnOutcome = 'unconfirmed';
+    let subagents: NonNullable<Message['subagents']> = [];
     let fullThinking = "正在分析请求，自动规划执行...";
     let steps: ExecutionStep[] = [];
     let currentReferences: Reference[] = [];
     let workflowMermaid: string | undefined;
     let contentFrame: number | undefined;
+    let disconnected = false;
+    const publish = () => onChunk({
+      content: fullText, thinking: fullThinking, executionSteps: steps, references: currentReferences,
+      workflowMermaid, subagents, stopped: outcome === 'stopped',
+      childStatusUnknown: disconnected || outcome === 'failed' || outcome === 'completed',
+      ...(outcome !== 'unconfirmed' && { streaming: false }),
+    });
     const publishContent = () => {
       if (contentFrame !== undefined) return;
       contentFrame = requestAnimationFrame(() => {
         contentFrame = undefined;
-        onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+        publish();
       });
     };
 
@@ -947,7 +954,9 @@ export class ApiService {
 
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
-        throw new Error(body.detail || '请求失败');
+        outcome = 'failed';
+        fullThinking = `✗ 请求失败: ${body.detail || response.status}`;
+        return outcome;
       }
 
       const reader = response.body?.getReader();
@@ -970,31 +979,38 @@ export class ApiService {
           for (const line of lines) {
             if (line.startsWith('data: ')) {
               const dataStr = line.replace('data: ', '').trim();
-              if (dataStr === '[DONE]') {
-                if (!hadError) fullThinking = runtimeMode === 'qa' ? "✓ 回答完成" : "✓ 执行完成";
-                onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
-                break;
-              }
+              if (dataStr === '[DONE]') continue; // Transport sentinel, not a result.
 
               try {
                 const data = JSON.parse(dataStr);
 
                 switch (data.type) {
+                  case 'subagent':
+                    subagents = subagentRows([...subagents, data.data]);
+                    publish();
+                    break;
+
+                  case 'turn_stopped':
+                    outcome = 'stopped';
+                    fullThinking = '';
+                    publish();
+                    break;
+
                   case 'workflow_start':
                     fullThinking = `正在执行: ${data.skill_name}`;
-                    onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+                    publish();
                     break;
 
                   case 'workflow_graph':
                     if (data.data?.format === 'mermaid' && data.data?.content) {
                       workflowMermaid = data.data.content;
-                      onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+                      publish();
                     }
                     break;
 
                   case 'thinking':
                     fullThinking = data.content;
-                    onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+                    publish();
                     break;
 
                   case 'steps':
@@ -1005,7 +1021,7 @@ export class ApiService {
                       status: 'pending' as 'pending',
                       description: '等待执行...'
                     }));
-                    onChunk(fullText, fullThinking, [...steps], undefined, currentReferences, workflowMermaid);
+                    publish();
                     break;
 
                   case 'step_update': {
@@ -1018,7 +1034,7 @@ export class ApiService {
                     if (data.data.references?.length > 0) {
                       currentReferences = data.data.references;
                     }
-                    onChunk(fullText, fullThinking, [...steps], undefined, currentReferences, workflowMermaid);
+                    publish();
                     for (let i = 0; i < currentStep; i++) {
                       if (steps[i].status !== 'completed') steps[i].status = 'completed';
                     }
@@ -1031,19 +1047,22 @@ export class ApiService {
                     break;
 
                   case 'workflow_complete':
-                    steps.forEach(step => { step.status = 'completed'; });
+                    if (outcome !== 'unconfirmed') break;
+                    outcome = 'completed';
+                    steps = steps.map(step => ({ ...step, status: 'completed' }));
                     if (data.data?.references?.length > 0) {
                       currentReferences = data.data.references;
                     }
-                    if (!hadError) fullThinking = "✓ 执行完成";
-                    onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+                    fullThinking = runtimeMode === 'qa' ? '✓ 回答完成' : '✓ 执行完成';
+                    publish();
                     break;
 
                   case 'error':
-                    hadError = true;
+                    if (outcome === 'stopped') break;
+                    outcome = 'failed';
                     fullThinking = `✗ 错误: ${data.message}`;
                     fullText += `\n\n**错误**: ${data.message}`;
-                    onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+                    publish();
                     break;
                 }
               } catch (e) {
@@ -1056,23 +1075,29 @@ export class ApiService {
       }
 
     } catch (error) {
-      const isAborted = error instanceof Error && error.name === 'AbortError';
-      if (isAborted) {
-        fullThinking = "已中断";
-        fullText = fullText ? fullText + "\n\n*（用户已中断执行）*" : "*（用户已中断执行）*";
-      } else {
-        console.error("执行失败:", error);
-        fullThinking = "✗ 执行失败";
-        fullText = fullText ? fullText + `\n\n**错误**: ${error}` : `执行出错: ${error}`;
+      if (!(error instanceof Error && error.name === 'AbortError')) {
+        console.warn('聊天连接中断:', error);
       }
-      onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
-      if (isAborted) throw error;
     } finally {
-      if (contentFrame !== undefined) {
-        cancelAnimationFrame(contentFrame);
-        onChunk(fullText, fullThinking, steps, undefined, currentReferences, workflowMermaid);
+      if (contentFrame !== undefined) cancelAnimationFrame(contentFrame);
+      if (outcome === 'unconfirmed') {
+        disconnected = true;
+        fullThinking = '连接已断开，本轮结果未确认';
       }
+      publish();
     }
+    return outcome;
+  }
+
+  async stopChat(sessionId: string, assistantId: string): Promise<{ status: 'stopping' | 'not_running' }> {
+    const response = await this._fetch(`${BACKEND_URL}/api/v1/chat/stop`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, assistant_message_id: assistantId }),
+    });
+    if (!response.ok) throw new Error(`请求停止失败: ${response.status}`);
+    const result = await response.json();
+    if (result?.status !== 'stopping' && result?.status !== 'not_running') throw new Error('无法确认停止请求');
+    return { status: result.status };
   }
 
   async controlChat(body: {
@@ -1103,6 +1128,7 @@ export class ApiService {
 
   async getChatQueue(sessionId: string): Promise<{
     active: boolean;
+    active_assistant_message_id?: string | null;
     steer_available: boolean;
     count: number;
     items: {

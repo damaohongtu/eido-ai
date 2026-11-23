@@ -2,10 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import uuid
 from dataclasses import dataclass
 from typing import Optional
+
+
+@dataclass
+class TurnStop:
+    """One-shot cancellation capability for one chat producer on the backend event loop."""
+
+    assistant_id: str
+    requested: bool = False
+    finished: bool = False
+    cleanup_failed: bool = False
+    producer: asyncio.Task | None = None
+
+    def request(self) -> bool:
+        if self.finished:
+            return False
+        if not self.requested:
+            self.requested = True
+            if self.producer is not None and not self.producer.cancelling():
+                self.producer.cancel()
+        return True
+
+    def finish(self) -> None:
+        self.finished = True
+        self.producer = None
 
 
 @dataclass(frozen=True)
@@ -34,12 +59,15 @@ class ChatExecutionGuard:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active: set[str] = set()
+        self._turns: dict[str, TurnStop] = {}
         self._session_project_leases: dict[str, ProjectLease] = {}
         self._project_readers: dict[str, set[str]] = {}
         self._project_writers: dict[str, str] = {}
         self._active_upload_users: set[str] = set()
 
-    def try_acquire(self, session_id: str, *, project_id: Optional[str] = None) -> bool:
+    def try_acquire(
+        self, session_id: str, *, project_id: Optional[str] = None, stop: TurnStop | None = None
+    ) -> bool:
         """Acquire a session and its optional Project reader atomically."""
         with self._lock:
             if session_id in self._active:
@@ -48,6 +76,8 @@ class ChatExecutionGuard:
                 return False
 
             self._active.add(session_id)
+            if stop is not None:
+                self._turns[session_id] = stop
             if project_id is not None:
                 lease = ProjectLease(
                     project_id=project_id,
@@ -57,6 +87,16 @@ class ChatExecutionGuard:
                 self._project_readers.setdefault(project_id, set()).add(lease.token)
                 self._session_project_leases[session_id] = lease
             return True
+
+    def active_assistant_id(self, session_id: str) -> str | None:
+        with self._lock:
+            turn = self._turns.get(session_id)
+            return turn.assistant_id if turn and not turn.finished else None
+
+    def request_stop(self, session_id: str, assistant_id: str) -> bool:
+        with self._lock:
+            turn = self._turns.get(session_id)
+            return bool(turn and turn.assistant_id == assistant_id and turn.request())
 
     def try_acquire_many(self, session_ids: list[str]) -> bool:
         unique_ids = set(session_ids)
@@ -69,6 +109,7 @@ class ChatExecutionGuard:
     def release(self, session_id: str) -> None:
         with self._lock:
             self._active.discard(session_id)
+            self._turns.pop(session_id, None)
             lease = self._session_project_leases.pop(session_id, None)
             if lease is not None:
                 self._release_project_lease_locked(lease)
@@ -77,6 +118,7 @@ class ChatExecutionGuard:
         with self._lock:
             for session_id in set(session_ids):
                 self._active.discard(session_id)
+                self._turns.pop(session_id, None)
                 lease = self._session_project_leases.pop(session_id, None)
                 if lease is not None:
                     self._release_project_lease_locked(lease)

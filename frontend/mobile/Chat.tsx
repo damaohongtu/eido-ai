@@ -18,6 +18,7 @@ import {
 import { SUPPORTED_FILE_ACCEPT } from '../utils/supportedFiles';
 import ModelSelector from '../components/ModelSelector';
 import RuntimeModeSelector from '../components/RuntimeModeSelector';
+import TurnActivity from '../components/TurnActivity';
 const Mermaid = lazy(() => import('../components/Mermaid'));
 import { Empty, ErrorMessage, Icon, Sheet } from './ui';
 
@@ -84,6 +85,7 @@ export default function Chat(props: ChatAreaProps) {
                   )}
                 </details>
               )}
+            {m.role === 'assistant' && <TurnActivity {...m} />}
             <div className="h5-bubble markdown-body">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
@@ -136,7 +138,7 @@ export default function Chat(props: ChatAreaProps) {
                   },
                 }}
               >
-                {m.content || (c.activeSessionRunning ? '正在思考…' : '')}
+                {m.content || (!m.stopped && c.activeSessionRunning && m.id === c.conversationMessages.at(-1)?.id ? '正在思考…' : '')}
               </ReactMarkdown>
             </div>
             {m.role === 'assistant' &&
@@ -327,8 +329,10 @@ export default function Chat(props: ChatAreaProps) {
                   type="button"
                   onClick={c.handleStop}
                   className="h5-stop"
+                  aria-label={c.stopping ? '正在停止生成' : '停止生成'}
+                  disabled={c.stopping}
                 >
-                  停止
+                  {c.stopping ? '停止中' : '停止'}
                 </button>
               )}
               {c.activeSessionRunning && (

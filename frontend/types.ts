@@ -163,11 +163,21 @@ export interface SkillAgentRef {
   context_config?: Record<string, any>;
 }
 
+export interface Subagent {
+  id: string;
+  title: string;
+  status: 'requested' | 'running' | 'completed' | 'failed' | 'stopped';
+  summary?: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   thinking?: string;
+  subagents?: Subagent[];
+  stopped?: boolean;
+  childStatusUnknown?: boolean;
   thinkingLog?: string[];   // 执行过程中每条 thinking 事件的有序记录
   executionSteps?: ExecutionStep[];
   workflowMermaid?: string;

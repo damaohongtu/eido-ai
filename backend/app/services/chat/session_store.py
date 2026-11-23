@@ -1377,6 +1377,20 @@ class ChatSessionStore:
 
     # -------------------- message operations -------------------- #
 
+    def has_assistant_id(self, user_id: str, session_id: str, assistant_id: str) -> bool:
+        """Also recognize an accepted turn that disconnected before its first output."""
+        with self._lock:
+            return (
+                self.conn.execute(
+                    "SELECT 1 FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id "
+                    "WHERE s.user_id=? AND m.session_id=? AND (m.id=? OR "
+                    "(m.role='user' AND json_valid(m.extra_json) AND "
+                    "json_extract(m.extra_json, '$.assistantMessageId')=?)) LIMIT 1",
+                    (user_id, session_id, assistant_id, assistant_id),
+                ).fetchone()
+                is not None
+            )
+
     def list_messages(
         self, session_id: str, *, user_id: Optional[str] = None, limit: Optional[int] = None
     ) -> list[dict]:

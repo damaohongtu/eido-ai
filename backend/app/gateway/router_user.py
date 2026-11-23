@@ -63,6 +63,12 @@ async def proxy_chat_control(request: Request, user_id: str = Depends(resolve_us
     return await proxy_request(request, handle, upstream_path="/api/v1/chat/control")
 
 
+@router.post("/chat/stop")
+async def proxy_chat_stop(request: Request, user_id: str = Depends(resolve_user_id)):
+    handle = await get_sandbox_manager().ensure_running(user_id)
+    return await proxy_request(request, handle, upstream_path="/api/v1/chat/stop")
+
+
 @router.get("/chat/queue/{session_id}")
 async def proxy_chat_queue(
     session_id: str,

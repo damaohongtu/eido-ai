@@ -18,7 +18,7 @@ export default function RuntimeModeSelector({ value, onChange, disabled }: {
         className="min-w-0 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs font-semibold text-gray-700 outline-none disabled:cursor-not-allowed disabled:opacity-50"
       >
         <option value="qa">问答</option>
-        <option value="agent">Agent</option>
+        <option value="agent">Agent（可委派子代理）</option>
       </select>
     </label>
   );

@@ -15,6 +15,7 @@ import {
 import Mermaid from './Mermaid';
 import ModelSelector from './ModelSelector';
 import RuntimeModeSelector from './RuntimeModeSelector';
+import TurnActivity from './TurnActivity';
 
 import { extractGeneratedFiles, isWorkspaceFileLink, normalizeWorkspacePath } from '../utils/chatFiles';
 import { useChatController, type ChatAreaProps } from '../hooks/useChatController';
@@ -45,6 +46,7 @@ const ChatArea: React.FC<ChatAreaProps> = ({
     setInput,
     activeSessionRunning,
     activeSessionCanStop,
+    stopping,
     steerAvailable,
     effectiveDeliveryMode,
     deliveryMode,
@@ -301,6 +303,7 @@ const ChatArea: React.FC<ChatAreaProps> = ({
                 </div>
               )}
 
+              {m.role === 'assistant' && <TurnActivity {...m} />}
               <div className={`inline-block px-5 py-4 rounded-2xl text-[15px] text-left shadow-sm ${
                 m.role === 'user' ? 'bg-gray-700 text-white' : 'bg-white border border-gray-200 text-gray-800'
               }`}>
@@ -309,7 +312,7 @@ const ChatArea: React.FC<ChatAreaProps> = ({
                     remarkPlugins={[remarkGfm]}
                     components={MarkdownComponents}
                   >
-                    {m.content || (activeSessionRunning && idx === conversationMessages.length - 1 ? "..." : "")}
+                    {m.content || (!m.stopped && activeSessionRunning && idx === conversationMessages.length - 1 ? "..." : "")}
                   </ReactMarkdown>
                 </div>
               </div>
@@ -558,7 +561,7 @@ const ChatArea: React.FC<ChatAreaProps> = ({
               </svg>
             </button>
             {activeSessionRunning && (
-              <div className="absolute bottom-4 right-14 z-20">
+              <div className={`absolute bottom-4 z-20 ${activeSessionCanStop ? 'right-24' : 'right-14'}`}>
                 <button
                   type="button"
                   onClick={() => setDeliveryMenuOpen(open => !open)}
@@ -592,16 +595,17 @@ const ChatArea: React.FC<ChatAreaProps> = ({
                 )}
               </div>
             )}
-            {activeSessionCanStop && !input.trim() && attachments.length === 0 ? (
+            {activeSessionCanStop && (
               <button
                 type="button"
                 onClick={handleStop}
-                className="absolute right-4 bottom-4 p-2 rounded-xl bg-red-100 text-red-600 hover:bg-red-200 transition-all"
-                title="停止生成"
+                className="absolute right-14 bottom-4 p-2 rounded-xl bg-red-100 text-red-600 hover:bg-red-200 disabled:opacity-50"
+                disabled={stopping}
+                title={stopping ? '正在停止生成' : '停止生成'}
               >
                 <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1" /></svg>
               </button>
-            ) : (
+            )}
               <button
                 type="submit"
                 disabled={!input.trim() && attachments.length === 0}
@@ -610,7 +614,6 @@ const ChatArea: React.FC<ChatAreaProps> = ({
               >
                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" /></svg>
               </button>
-            )}
           </div>
           {activeSessionRunning && (
             <div className="mt-2 px-1 text-[11px] font-medium text-gray-400">

@@ -13,7 +13,7 @@ from starlette.types import Receive, Scope, Send
 
 from app.core.auth import get_current_user_id
 from app.core.logging_context import reset_session_id, set_session_id
-from app.schemas.chat import ChatCompletionRequest, ChatControlRequest, ChatRequest
+from app.schemas.chat import ChatCompletionRequest, ChatControlRequest, ChatRequest, ChatStopRequest
 from app.services.chat.events import ChatEvent, StreamSignal
 from app.services.chat.execution_guard import get_chat_execution_guard
 from app.services.chat.session_store import get_chat_session_store
@@ -21,7 +21,13 @@ from app.services.chat.session_workspace import (
     get_session_workspace_manager,
     validate_session_id,
 )
-from app.services.chat.turn import ChatTurn, ChatTurnRejected, prepare_chat_turn, resolve_chat_model
+from app.services.chat.turn import (
+    ChatTurn,
+    ChatTurnRejected,
+    check_assistant_id,
+    prepare_chat_turn,
+    resolve_chat_model,
+)
 from app.services.claude.execution_profile import resolve_runtime_mode
 from app.services.claude.models import load_model_catalog
 from app.services.files.supported_types import (
@@ -157,6 +163,21 @@ def _complete_chat(
     return response
 
 
+@router.post("/stop")
+async def stop_chat(request: ChatStopRequest, user_id: str = Depends(get_current_user_id)):
+    try:
+        validate_session_id(request.session_id)
+        validate_session_id(request.assistant_message_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if get_chat_session_store().get_session(user_id, request.session_id) is None:
+        raise HTTPException(status_code=404, detail="会话不存在或不属于当前用户")
+    accepted = get_chat_execution_guard().request_stop(
+        request.session_id, request.assistant_message_id
+    )
+    return {"status": "stopping" if accepted else "not_running"}
+
+
 @router.post("/control")
 async def control_active_chat(
     request: ChatControlRequest,
@@ -233,6 +254,12 @@ async def control_active_chat(
 
     from app.services.chat.execution_queue import QueuedChatRun, get_chat_execution_queue
 
+    if message_id == request.assistant_message_id:
+        raise HTTPException(status_code=400, detail="user 与 assistant 消息 ID 不能相同")
+    try:
+        check_assistant_id(user_id, session_id, request.assistant_message_id)
+    except ChatTurnRejected as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     queue = get_chat_execution_queue()
     position = queue.enqueue(
         QueuedChatRun(
@@ -274,6 +301,7 @@ async def get_chat_queue(
         )
     return {
         "active": active,
+        "active_assistant_message_id": get_chat_execution_guard().active_assistant_id(session_id),
         "steer_available": steer_available,
         "count": len(items),
         "items": items,

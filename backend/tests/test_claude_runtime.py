@@ -155,7 +155,7 @@ def test_runtime_uses_native_options_persists_init_and_switches_model(runtime, m
         async def query(self, prompt):
             self.prompts.append(prompt)
 
-        async def receive_response(self):
+        async def receive_messages(self):
             yield SystemMessage(subtype="init", data={"session_id": "native-session"})
             # SID is durable before any text/tool output.
             assert store.get_claude_session_id("u1", "session1") == "native-session"
@@ -214,7 +214,7 @@ def test_qa_profile_is_one_turn_text_only(runtime, monkeypatch):
         async def query(self, prompt):
             self.prompt = prompt
 
-        async def receive_response(self):
+        async def receive_messages(self):
             yield SystemMessage(subtype="init", data={"session_id": "qa-native-session"})
             yield AssistantMessage(content=[TextBlock("你好")], model="sonnet")
             yield result()
@@ -272,7 +272,7 @@ def test_rate_limit_resumes_without_replaying_the_original_task(runtime, monkeyp
         async def query(self, prompt):
             self.prompts.append(prompt)
 
-        async def receive_response(self):
+        async def receive_messages(self):
             yield SystemMessage(subtype="init", data={"session_id": "native-session"})
             if len(clients) == 1:
                 yield RateLimitEvent(
@@ -308,6 +308,204 @@ def test_rate_limit_resumes_without_replaying_the_original_task(runtime, monkeyp
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("phase", ["connect", "running", "quota"])
+async def test_explicit_stop_confirms_teardown_without_retry_or_completion(
+    runtime, monkeypatch, phase
+):
+    import claude_agent_sdk
+
+    from app.services.chat.execution_guard import TurnStop
+
+    runtime, _ = runtime
+    stop = TurnStop("reply")
+    ready, closing, allow_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls, events = [], []
+
+    class Client:
+        def __init__(self, options):
+            calls.append("client")
+
+        async def connect(self):
+            if phase == "connect":
+                ready.set()
+                await asyncio.Event().wait()
+
+        async def query(self, prompt):
+            calls.append("query")
+
+        async def receive_messages(self):
+            yield SystemMessage(subtype="init", data={"session_id": "native"})
+            if phase == "quota":
+                yield result(True, api_error_status=429)
+            else:
+                yield delta("partial")
+                await asyncio.Event().wait()
+
+        async def interrupt(self):
+            calls.append("interrupt")
+
+        async def stop_task(self, task_id):
+            calls.append(task_id)
+
+        async def disconnect(self):
+            closing.set()
+            if phase != "quota":
+                await allow_close.wait()
+            calls.append("closed")
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+
+    async def drain():
+        async for event in runtime.stream_events(
+            [Message(role="user", content="hi")], user_id="u1", session_id="session1", stop=stop
+        ):
+            events.append(event)
+            if isinstance(event, dict) and (
+                event.get("content") == "partial" or "额度受限" in event.get("content", "")
+            ):
+                ready.set()
+
+    task = asyncio.create_task(drain())
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+        if phase == "running":
+            runtime.sessions.entries["u1", "session1"].active_task_ids.add("delegated-active")
+        assert stop.request()
+        await asyncio.wait_for(closing.wait(), 1)
+        if phase != "quota":
+            assert {"type": "turn_stopped"} not in events
+        allow_close.set()
+        await asyncio.wait_for(task, 1)
+        assert events.count({"type": "turn_stopped"}) == 1
+        assert not {"error", "workflow_complete"} & {e["type"] for e in payloads(events)}
+        assert not runtime.sessions.entries and calls.count("closed") == calls.count("client") == 1
+        if phase == "running":
+            assert calls.count("interrupt") == calls.count("delegated-active") == 1
+        if phase == "connect":
+            assert "query" not in calls
+    finally:
+        allow_close.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_disconnect_after_explicit_stop_unblocks_full_event_queue(runtime, monkeypatch):
+    import claude_agent_sdk
+
+    from app.services.chat.execution_guard import TurnStop
+
+    service, _ = runtime
+    stop = TurnStop("reply")
+    stopped = asyncio.Event()
+    fill = asyncio.Event()
+
+    class Client:
+        def __init__(self, options):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def query(self, prompt):
+            pass
+
+        async def receive_messages(self):
+            yield delta("ready")
+            await fill.wait()
+            for _ in range(500):
+                yield delta("buffered")
+
+        async def interrupt(self):
+            pass
+
+        async def disconnect(self):
+            stopped.set()
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+    events = service.stream_events(
+        [Message(role="user", content="hi")], user_id="u1", session_id="session1", stop=stop
+    )
+    async for event in events:
+        if isinstance(event, dict) and event.get("content") == "ready":
+            break
+    fill.set()
+    await asyncio.sleep(0)  # let producer run until its queue put blocks
+    stop.request()
+    await asyncio.wait_for(stopped.wait(), 1)
+    async with asyncio.timeout(1):
+        while not stop.finished:
+            await asyncio.sleep(0)
+    await asyncio.wait_for(events.aclose(), 1)
+    assert not service.sessions.entries
+
+
+@pytest.mark.parametrize("during_connect", [True, False])
+async def test_teardown_failure_quarantines_turn_instead_of_confirming_stop(
+    runtime, monkeypatch, during_connect
+):
+    import claude_agent_sdk
+
+    from app.schemas.chat import ChatRequest
+    from app.services.chat.execution_guard import get_chat_execution_guard
+    from app.services.chat.turn import prepare_chat_turn
+    from app.services.claude import runtime as runtime_module
+
+    service, store = runtime
+    ready = asyncio.Event()
+
+    class Client:
+        def __init__(self, options):
+            pass
+
+        async def connect(self):
+            if during_connect:
+                ready.set()
+                await asyncio.Event().wait()
+
+        async def query(self, prompt):
+            pass
+
+        async def interrupt(self):
+            raise RuntimeError("already terminating")
+
+        async def receive_messages(self):
+            yield delta("partial")
+            ready.set()
+            await asyncio.Event().wait()
+
+        async def disconnect(self):
+            raise RuntimeError("teardown failed")
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+    monkeypatch.setattr(runtime_module, "get_claude_runtime", lambda: service)
+    turn = prepare_chat_turn(
+        "u1",
+        ChatRequest(
+            session_id="session1",
+            assistant_message_id="reply",
+            messages=[Message(role="user", content="hi")],
+        ),
+    )
+    guard = get_chat_execution_guard()
+
+    async def drain():
+        return [e async for e in turn.events()]
+
+    task = asyncio.create_task(drain())
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        assert guard.request_stop("session1", "reply")
+        data = payloads(await asyncio.wait_for(task, 2))
+        assert "error" in {e["type"] for e in data}
+        assert not {"turn_stopped", "workflow_complete"} & {e["type"] for e in data}
+        assert guard.is_active("session1")
+        assert not store.list_messages("session1", user_id="u1")[-1]["extra"].get("stopped")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        guard.release("session1")
+
+
 def test_cancelling_a_stream_closes_the_client_and_releases_pool(runtime, monkeypatch):
     import claude_agent_sdk
 
@@ -328,7 +526,7 @@ def test_cancelling_a_stream_closes_the_client_and_releases_pool(runtime, monkey
         async def query(self, prompt):
             pass
 
-        async def receive_response(self):
+        async def receive_messages(self):
             yield SystemMessage(subtype="init", data={"session_id": "native-session"})
             yield delta("started")
             await asyncio.Event().wait()

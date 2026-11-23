@@ -45,6 +45,13 @@ class ChatCompletionRequest(ChatRequest):
     assistant_message_id: str = Field(default_factory=lambda: uuid4().hex[:12])
 
 
+class ChatStopRequest(BaseModel):
+    """Identify one exact running turn; a stop never follows the session."""
+
+    session_id: str = Field(min_length=1, max_length=64)
+    assistant_message_id: str = Field(min_length=1, max_length=64)
+
+
 class ChatControlRequest(BaseModel):
     """Additional input submitted while a session is already executing."""
 

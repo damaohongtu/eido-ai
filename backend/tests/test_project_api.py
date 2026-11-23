@@ -75,6 +75,7 @@ class CapturingChatService:
         project_id: str | None = None,
         model: str | None = None,
         runtime_mode: str = "agent",
+        stop=None,
     ):
         self.project_context = project_context
         self.messages = list(messages)
@@ -626,6 +627,7 @@ def test_chat_control_queues_for_owned_active_session_and_reports_status(
         assert status.status_code == 200, status.text
         assert status.json() == {
             "active": True,
+            "active_assistant_message_id": None,
             "steer_available": False,
             "count": 1,
             "items": [
@@ -642,6 +644,94 @@ def test_chat_control_queues_for_owned_active_session_and_reports_status(
 
         get_chat_execution_queue().remove("user-a", session["id"], "queued-user")
         guard.release(session["id"])
+
+
+def test_stop_is_owned_idempotent_and_cannot_target_a_replacement(project_api):
+    from app.gateway.router_user import router as gateway
+    from app.schemas.chat import ChatRequest
+
+    sid = _create_session(project_api, title="Stop")["id"]
+    url = "/api/v1/chat/stop"
+    assert any(route.path == "/chat/stop" and "POST" in route.methods for route in gateway.routes)
+
+    def stop(assistant):
+        return project_api.client.post(
+            url, json={"session_id": sid, "assistant_message_id": assistant}
+        )
+
+    def prepare(assistant):
+        return chat_turn.prepare_chat_turn(
+            "user-a",
+            ChatRequest(
+                session_id=sid,
+                assistant_message_id=assistant,
+                messages=[{"role": "user", "content": "hi"}],
+            ),
+        )
+
+    turn = prepare("assistant-one")
+    try:
+        project_api.login_as("user-b")
+        assert stop("assistant-one").status_code == 404
+        project_api.login_as("user-a")
+        assert (
+            project_api.client.get(f"/api/v1/chat/queue/{sid}").json()[
+                "active_assistant_message_id"
+            ]
+            == "assistant-one"
+        )
+        assert stop("assistant-two").json() == {"status": "not_running"}
+        assert stop("assistant-one").json() == {"status": "stopping"}
+        assert stop("assistant-one").json() == {"status": "stopping"}
+        import asyncio
+
+        async def drain():
+            return [e async for e in turn.events()]
+
+        assert {"type": "turn_stopped"} in asyncio.run(drain())
+        saved = project_api.store.list_messages(sid, user_id="user-a")[-1]
+        assert saved["content"] == "" and saved["extra"]["stopped"]
+    finally:
+        turn.close()
+    replacement = prepare("assistant-two")
+    try:
+        assert stop("assistant-one").json() == {"status": "not_running"}
+    finally:
+        replacement.close()
+
+
+def test_turn_ids_cannot_be_reused_across_duplicate_interactive_or_queue_admissions(project_api):
+    sid = _create_session(project_api, title="Turn IDs")["id"]
+    chat = {
+        "session_id": sid,
+        "messages": [{"role": "user", "content": "hi"}],
+        "assistant_message_id": "first",
+    }
+    post = project_api.client.post
+    assert post("/api/v1/chat/chat", json=chat).status_code == 200
+    assert post("/api/v1/chat/chat", json=chat).status_code == 409
+    control = _chat_control_payload(sid) | {"assistant_message_id": "first"}
+    assert post("/api/v1/chat/control", json=control).status_code == 409
+    assert (
+        post("/api/v1/chat/chat", json=chat | {"assistant_message_id": "../bad"}).status_code == 400
+    )
+
+    from app.services.chat.execution_queue import get_chat_execution_queue
+
+    guard = get_chat_execution_guard()
+    assert guard.try_acquire(sid)
+    try:
+        queued = control | {"assistant_message_id": "second"}
+        assert post("/api/v1/chat/control", json=queued).status_code == 200
+        assert post("/api/v1/chat/control", json=queued).status_code == 409
+        guard.release(sid)
+        assert (
+            post("/api/v1/chat/chat", json=chat | {"assistant_message_id": "second"}).status_code
+            == 409
+        )
+    finally:
+        get_chat_execution_queue().remove("user-a", sid, "queued-user")
+        guard.release(sid)
 
 
 def test_chat_control_rejects_foreign_session(project_api: ProjectApiHarness):

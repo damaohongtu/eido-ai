@@ -105,6 +105,43 @@ def test_fifo_within_one_session_and_parallel_across_sessions(queue_harness):
     get_chat_execution_guard().release(session_b["id"])
 
 
+async def test_stopping_an_active_queued_turn_preserves_fifo_and_partial_output(
+    queue_harness, monkeypatch
+):
+    store, service = queue_harness
+    sid = store.create_session("u1", title="Stop queue", session_id="queued-stop")["id"]
+    queue, guard = ChatExecutionQueue(), get_chat_execution_guard()
+    first, confirmed, next_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stream(messages, context, *, stop, **kwargs):
+        if messages[0].content == "first":
+            yield {"type": "content", "content": "partial"}
+            first.set()
+            await confirmed.wait()
+            assert stop.requested
+            yield {"type": "turn_stopped"}
+        else:
+            next_started.set()
+            assert not stop.requested and not guard.request_stop(sid, "a-m1")
+            yield {"type": "content", "content": "second"}
+        yield StreamSignal.DONE
+
+    monkeypatch.setattr(service, "stream_events", stream)
+    queue.enqueue(_run("u1", sid, "m1", "first"))
+    queue.enqueue(_run("u1", sid, "m2", "second"))
+    await asyncio.wait_for(first.wait(), 1)
+    assert guard.active_assistant_id(sid) == "a-m1"
+    assert guard.request_stop(sid, "a-m1")
+    assert not next_started.is_set()
+    confirmed.set()
+    await asyncio.wait_for(next_started.wait(), 1)
+    messages = store.list_messages(sid, user_id="u1")
+    assert messages[0]["extra"]["deliveryStatus"] == "stopped"
+    assert messages[1]["content"] == "partial" and messages[1]["extra"]["stopped"]
+    assert [item["content"] for item in messages[2:]] == ["second", "second"]
+    assert not guard.is_active(sid)
+
+
 def test_take_removes_only_the_promoted_message_and_preserves_order():
     queue = ChatExecutionQueue()
     first = _run("u1", "session-a", "m1", "first")

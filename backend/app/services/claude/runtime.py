@@ -10,7 +10,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
+from anyio import CancelScope
+
 from app.services.chat.events import ChatEvent, StreamSignal
+from app.services.chat.execution_guard import TurnStop
 from app.services.claude.context import context_instructions, prepare_recovery_context
 from app.services.claude.execution_profile import QA_SYSTEM_PROMPT, get_execution_profile
 from app.services.claude.prompt import (
@@ -20,7 +23,7 @@ from app.services.claude.prompt import (
     build_prompt,
     build_qa_prompt,
 )
-from app.services.claude.session_pool import ClaudeSessionPool
+from app.services.claude.session_pool import ClaudeCleanupError, ClaudeSessionPool
 from app.services.claude.turn import RateLimitPause, ResumeUnavailable, stream_turn
 from app.services.projects.context import ProjectContext
 from app.services.skills.catalog import SkillCatalog
@@ -110,13 +113,6 @@ class ClaudeRuntime:
             logger.info("Claude session 已注入 steer: session=%s", session_id)
         return steered
 
-    async def interrupt_session(self, user_id: Optional[str], session_id: str) -> bool:
-        """Interrupt an active turn. Reserved for the explicit stop action."""
-        interrupted = await self.sessions.interrupt(user_id, session_id)
-        if interrupted:
-            logger.info("Claude session 已中断: session=%s", session_id)
-        return interrupted
-
     async def shutdown(self) -> None:
         """应用关闭时回收所有 Claude Code 子进程。"""
         await self.sessions.shutdown()
@@ -132,6 +128,7 @@ class ClaudeRuntime:
         project_id: Optional[str] = None,
         model: Optional[str] = None,
         runtime_mode: str = "agent",
+        stop: TurnStop | None = None,
     ) -> AsyncGenerator[ChatEvent, None]:
         """通过 claude_agent_sdk 自动规划执行，流式返回对话事件。
 
@@ -317,6 +314,7 @@ class ClaudeRuntime:
 
         queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue(maxsize=256)
         had_error = False
+        consumer_closing = False
 
         def save_native_session(sid: str | None) -> None:
             self._save_claude_sid(
@@ -391,8 +389,10 @@ class ClaudeRuntime:
             retrying = False
             resume_sid = claude_sid
             retry_count = 0
+            if stop is not None:
+                stop.producer = asyncio.current_task()
             try:
-                while True:
+                while stop is None or not stop.requested:
                     try:
                         await run_turn(resume_sid, retrying)
                         break
@@ -439,13 +439,18 @@ class ClaudeRuntime:
                             ) from None
                         retrying = True
             except asyncio.CancelledError:
-                raise
+                if stop is None or not stop.requested:
+                    raise
             except Exception as exc:
+                if stop and isinstance(exc, ClaudeCleanupError):
+                    stop.cleanup_failed = True
                 logger.exception("Claude Code 执行失败")
                 had_error = True
                 await queue.put({"type": "error", "message": str(exc)})
             finally:
-                if not asyncio.current_task().cancelling():
+                if stop is not None:
+                    stop.finish()
+                if not consumer_closing:
                     await queue.put(None)
 
         async def heartbeat() -> None:
@@ -462,13 +467,24 @@ class ClaudeRuntime:
                 if ev is None:
                     break
                 yield ev
-            if not had_error:
+            if stop and stop.requested and not stop.cleanup_failed:
+                yield {"type": "turn_stopped"}
+            elif not had_error:
                 yield {"type": "workflow_complete", "data": {"references": []}}
             logger.info("◀ stream_events 完成")
         finally:
+            consumer_closing = True
+            # A previously cancelled producer may already be blocked publishing
+            # its terminal sentinel to a full queue. No consumer remains.
+            while not queue.empty():
+                queue.get_nowait()
             hb_task.cancel()
-            prod_task.cancel()
-            await asyncio.gather(hb_task, prod_task, return_exceptions=True)
+            if not prod_task.cancelling():
+                prod_task.cancel()
+            # SSE disconnect can cancel the entire ASGI response scope. The session
+            # guard may only be released after the native owner has shut down.
+            with CancelScope(shield=True):
+                await asyncio.gather(hb_task, prod_task, return_exceptions=True)
 
         yield StreamSignal.DONE
 

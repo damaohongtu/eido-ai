@@ -1,7 +1,6 @@
 """Prepare and persist interactive chat turns independently of HTTP."""
 
 import logging
-import uuid
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -10,10 +9,10 @@ from typing import Literal
 from app.core.config import settings
 from app.core.logging_context import reset_session_id, set_session_id
 from app.schemas.chat import ChatRequest, Message
-from app.services.chat.events import ChatEvent, ChatStreamState
-from app.services.chat.execution_guard import ChatExecutionGuard, get_chat_execution_guard
+from app.services.chat.events import ChatEvent, ChatStreamState, StreamSignal
+from app.services.chat.execution_guard import ChatExecutionGuard, TurnStop, get_chat_execution_guard
 from app.services.chat.session_store import ChatSessionStore, get_chat_session_store
-from app.services.chat.session_workspace import get_session_workspace_manager
+from app.services.chat.session_workspace import get_session_workspace_manager, validate_session_id
 from app.services.claude import runtime as claude_runtime
 from app.services.claude.execution_profile import resolve_runtime_mode
 from app.services.claude.models import load_model_catalog
@@ -43,6 +42,17 @@ def resolve_chat_model(model: str | None) -> str:
         raise ChatTurnRejected("input", "模型未配置，请从模型列表选择") from exc
 
 
+def check_assistant_id(user_id: str, session_id: str, assistant_id: str) -> None:
+    from app.services.chat.execution_queue import get_chat_execution_queue
+
+    if (
+        get_chat_execution_guard().active_assistant_id(session_id) == assistant_id
+        or get_chat_execution_queue().has_pending_assistant(user_id, session_id, assistant_id)
+        or get_chat_session_store().has_assistant_id(user_id, session_id, assistant_id)
+    ):
+        raise ChatTurnRejected("conflict", "该 assistant 消息 ID 已使用，请使用新的 ID")
+
+
 def _release_turn(guard: ChatExecutionGuard, user_id: str, session_id: str) -> None:
     guard.release(session_id)
     try:
@@ -58,7 +68,7 @@ class ChatTurn:
     user_id: str
     session_id: str
     message: Message
-    assistant_id: str
+    stop: TurnStop
     context: str | None
     model: str
     runtime_mode: str
@@ -69,52 +79,71 @@ class ChatTurn:
     guard: ChatExecutionGuard
     _closed: bool = field(default=False, init=False)
 
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            _release_turn(self.guard, self.user_id, self.session_id)
+    @property
+    def assistant_id(self) -> str:
+        return self.stop.assistant_id
+
+    def close(self, state: ChatStreamState | None = None) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.stop.finish()
+        state = state or ChatStreamState()
+        if self.stop.requested and not self.stop.cleanup_failed and not state.stopped:
+            state.apply({"type": "turn_stopped"})
+        try:
+            extra = state.extra()
+            if state.content or extra:
+                self.store.append_message(
+                    self.user_id,
+                    self.session_id,
+                    message_id=self.assistant_id,
+                    role="assistant",
+                    content=state.content,
+                    extra=extra,
+                )
+        finally:
+            if not self.stop.cleanup_failed:
+                _release_turn(self.guard, self.user_id, self.session_id)
 
     async def events(self) -> AsyncGenerator[ChatEvent, None]:
         token = set_session_id(self.session_id)
         state = ChatStreamState()
         try:
-            async with aclosing(
-                self.runtime.stream_events(
-                    [self.message],
-                    self.context,
-                    user_id=self.user_id,
-                    session_id=self.session_id,
-                    project_context=self.project_context,
-                    project_id=self.project_id,
-                    model=self.model,
-                    runtime_mode=self.runtime_mode,
-                )
-            ) as events:
-                async for event in events:
-                    if isinstance(event, dict):
-                        state.apply(event)
-                    yield event
+            if not self.stop.requested:
+                async with aclosing(
+                    self.runtime.stream_events(
+                        [self.message],
+                        self.context,
+                        user_id=self.user_id,
+                        session_id=self.session_id,
+                        project_context=self.project_context,
+                        project_id=self.project_id,
+                        model=self.model,
+                        runtime_mode=self.runtime_mode,
+                        stop=self.stop,
+                    )
+                ) as events:
+                    async for event in events:
+                        if event is StreamSignal.DONE:
+                            break
+                        if isinstance(event, dict):
+                            state.apply(event)
+                            if event["type"] == "turn_stopped":
+                                break
+                        yield event
         except Exception as exc:
             logger.exception("流式对话失败 session=%s", self.session_id)
             state.record_error(str(exc), stream_failed=True)
             raise
         finally:
             try:
-                content = state.content
-                if content or state.thinking.strip():
-                    self.store.append_message(
-                        self.user_id,
-                        self.session_id,
-                        message_id=self.assistant_id,
-                        role="assistant",
-                        content=content,
-                        extra=state.extra(),
-                    )
-            except Exception:
-                logger.exception("保存 assistant 消息失败 session=%s", self.session_id)
+                self.close(state)
             finally:
-                self.close()
                 reset_session_id(token)
+        if state.stopped:
+            yield {"type": "turn_stopped"}
+        yield StreamSignal.DONE
 
 
 def prepare_chat_turn(
@@ -129,6 +158,14 @@ def prepare_chat_turn(
     message = request.messages[-1]
     if message.role != "user" or not message.content.strip():
         raise ChatTurnRejected("input", "最后一条消息必须是非空 user 输入")
+    try:
+        validate_session_id(request.assistant_message_id)
+        if message.id is not None:
+            validate_session_id(message.id)
+            if message.id == request.assistant_message_id:
+                raise ValueError("user 与 assistant 消息 ID 不能相同")
+    except ValueError as exc:
+        raise ChatTurnRejected("input", str(exc)) from exc
     store = get_chat_session_store()
     if create_session:
         session = store.get_or_create_session(
@@ -143,7 +180,9 @@ def prepare_chat_turn(
         raise ChatTurnRejected("not_found", "会话不存在或不属于当前用户")
     project_id = session.get("project_id")
     guard = get_chat_execution_guard()
-    if not guard.try_acquire(session_id, project_id=project_id):
+    check_assistant_id(user_id, session_id, request.assistant_message_id)
+    stop = TurnStop(request.assistant_message_id)
+    if not guard.try_acquire(session_id, project_id=project_id, stop=stop):
         raise ChatTurnRejected("conflict", "该会话正在执行或所属项目正在变更，请稍后重试")
 
     try:
@@ -180,13 +219,18 @@ def prepare_chat_turn(
 
         get_session_workspace_manager().session_root(session_id)
         store.append_message(
-            user_id, session_id, message_id=message.id, role="user", content=message.content
+            user_id,
+            session_id,
+            message_id=message.id,
+            role="user",
+            content=message.content,
+            extra={"assistantMessageId": stop.assistant_id},
         )
         return ChatTurn(
             user_id=user_id,
             session_id=session_id,
             message=message,
-            assistant_id=request.assistant_message_id or uuid.uuid4().hex[:12],
+            stop=stop,
             context=request.context,
             model=model,
             runtime_mode=mode,

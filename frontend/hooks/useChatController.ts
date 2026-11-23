@@ -122,6 +122,7 @@ export function useChatController({
   const visibleMessageIdsRef = useRef<Set<string>>(new Set());
   const visibleMessagesRef = useRef<Map<string, Message>>(new Map());
   const lastQueueStatusRef = useRef<Record<string, string>>({});
+  const syncQueueRef = useRef<{ sessionId: string; sync: () => Promise<void> } | null>(null);
   currentSessionIdRef.current = session?.id ?? null;
   visibleMessageIdsRef.current = new Set(
     session?.messages.map((message) => message.id) || [],
@@ -129,21 +130,19 @@ export function useChatController({
   visibleMessagesRef.current = new Map(
     (session?.messages || []).map((message) => [message.id, message]),
   );
-  // 每条 assistant 消息的 thinking 事件累积日志：msgId → string[]
-  const thinkingLogsRef = useRef<Record<string, string[]>>({});
 
   const persistedSessionRunning = Boolean(
     session?.messages.some(
       (message) => message.role === 'assistant' && message.streaming,
     ),
   );
-  const activeSessionRunning = Boolean(
-    session?.id &&
-    (runningSessionIds.has(session.id) || persistedSessionRunning),
-  );
-  const activeSessionCanStop = Boolean(
-    session?.id && activeExecutions.has(session.id),
-  );
+  const [serverTarget, setServerTarget] = useState<{ sessionId: string; assistantId: string } | null>(null);
+  const [stopPendingId, setStopPendingId] = useState<string | null>(null);
+  const activeAssistantId = session && (activeExecutions.get(session.id)?.assistantId ||
+    (serverTarget?.sessionId === session.id ? serverTarget.assistantId : undefined));
+  const activeSessionRunning = Boolean(session && (activeAssistantId || runningSessionIds.has(session.id) || persistedSessionRunning));
+  const activeSessionCanStop = Boolean(activeAssistantId);
+  const stopping = Boolean(activeAssistantId && stopPendingId === activeAssistantId);
   const activeExecutionModel = session?.id
     ? activeExecutions.get(session.id)?.model
     : undefined;
@@ -176,7 +175,11 @@ export function useChatController({
   useEffect(() => {
     executionListeners.add(setRunningSessionIds);
     publishExecutions();
+    // Closing the page releases readers. It is not a request to stop a server turn.
+    const disconnect = () => activeExecutions.forEach(run => run.controller.abort());
+    window.addEventListener('pagehide', disconnect);
     return () => {
+      window.removeEventListener('pagehide', disconnect);
       executionListeners.delete(setRunningSessionIds);
     };
   }, []);
@@ -249,11 +252,16 @@ export function useChatController({
     if (!session?.id) return;
     const sessionId = session.id;
     let cancelled = false;
-    const syncStatus = async () => {
+    let syncing = false;
+    const syncStatus = async (reconcile = false) => {
+      if (cancelled || syncing) return;
+      syncing = true;
       try {
         const status = await api.getChatQueue(sessionId);
         if (cancelled) return;
         setServerSteerAvailable(status.steer_available);
+        const target = status.active && status.active_assistant_message_id;
+        setServerTarget(target ? { sessionId, assistantId: target } : null);
 
         status.items.forEach((item) => {
           if (visibleMessageIdsRef.current.has(item.message_id)) {
@@ -282,15 +290,15 @@ export function useChatController({
           });
         });
 
-        const statusSignature = `${status.active}:${status.count}`;
+        const statusSignature = `${status.active}:${target || ''}:${status.count}`;
         const previousStatus = lastQueueStatusRef.current[sessionId];
-        lastQueueStatusRef.current[sessionId] = statusSignature;
-        if (
-          previousStatus !== undefined &&
-          previousStatus !== statusSignature
-        ) {
+        const staleStreaming = !status.active && [...visibleMessagesRef.current.values()].some(message => message.streaming);
+        const changed = previousStatus !== undefined && previousStatus !== statusSignature;
+        if ((!activeExecutions.has(sessionId) && (changed || staleStreaming)) || (reconcile && !status.active)) {
           await onRefreshSession(sessionId);
+          if (cancelled) return;
         }
+        lastQueueStatusRef.current[sessionId] = statusSignature;
 
         if (
           !activeExecutions.has(sessionId) &&
@@ -303,9 +311,12 @@ export function useChatController({
         publishExecutions();
       } catch {
         // An older backend may not expose queue status yet.
-        setServerSteerAvailable(false);
+        if (!cancelled) setServerSteerAvailable(false);
+      } finally {
+        syncing = false;
       }
     };
+    syncQueueRef.current = { sessionId, sync: () => syncStatus(true) };
     void syncStatus();
     const timer = window.setInterval(syncStatus, 2500);
     return () => {
@@ -475,66 +486,46 @@ export function useChatController({
     }, 0);
   };
 
-  /** 构建单条消息的 thinking 累积回调 */
-  const makeUpdater = (sessionId: string, assistantId: string) => {
-    thinkingLogsRef.current[assistantId] = [];
-    return (
-      content: string,
-      thinking: string,
-      steps?: any,
-      confirmation?: any,
-      references?: any,
-      mermaid?: string,
-    ) => {
-      if (thinking) {
-        const log = thinkingLogsRef.current[assistantId];
-        if (log[log.length - 1] !== thinking) {
-          log.push(thinking);
-        }
-      }
-      onUpdateMessage(sessionId, assistantId, {
-        content,
-        thinking,
-        thinkingLog: [...thinkingLogsRef.current[assistantId]],
-        executionSteps: steps,
-        pendingConfirmation: confirmation,
-        references,
-        workflowMermaid: mermaid,
-      });
-    };
-  };
-
-  /** 单次执行：无论是否有技能提示，统一交由后端 claude_agent_sdk 自动规划 */
   const runSingleSkill = async (
-    sessionId: string,
-    msgs: Message[],
-    assistantId: string,
+    sessionId: string, msgs: Message[], assistantId: string, context?: string, skillId?: string,
   ) => {
     const controller = new AbortController();
+    let thinkingLog: string[] = [];
+    let content = '';
     markSessionRunning(sessionId, { assistantId, controller, model });
     try {
-      await api.streamChat(
-        msgs,
-        makeUpdater(sessionId, assistantId),
-        sessionId,
-        assistantId,
-        undefined,
-        undefined,
-        controller.signal,
-        model,
-        runtimeMode,
-      );
-    } finally {
-      delete thinkingLogsRef.current[assistantId];
-      if (activeExecutions.get(sessionId)?.assistantId === assistantId) {
-        markSessionRunning(sessionId);
+      const outcome = await api.streamChat(msgs, update => {
+        if (update.thinking && update.thinking !== thinkingLog.at(-1)) thinkingLog = [...thinkingLog, update.thinking];
+        content = update.content ?? content;
+        onUpdateMessage(sessionId, assistantId, { ...update, thinkingLog });
+      }, sessionId, assistantId, context, skillId, controller.signal, model, runtimeMode);
+      if (outcome === 'unconfirmed') {
+        if (syncQueueRef.current?.sessionId === sessionId) await syncQueueRef.current.sync();
+      } else {
+        setServerTarget(previous => previous?.sessionId === sessionId && previous.assistantId === assistantId ? null : previous);
       }
+      return { outcome, content };
+    } finally {
+      if (activeExecutions.get(sessionId)?.controller === controller) markSessionRunning(sessionId);
     }
   };
 
-  /** 用户点击停止，中断当前执行 */
-  const handleStop = () => {
-    if (session) activeExecutions.get(session.id)?.controller.abort();
+  /** Keep reading SSE: the stop response acknowledges the request, not the outcome. */
+  const handleStop = async () => {
+    if (!session || !activeAssistantId || stopping) return;
+    const sessionId = session.id;
+    setStopPendingId(activeAssistantId);
+    try {
+      const result = await api.stopChat(sessionId, activeAssistantId);
+      if (result.status === 'not_running') {
+        setServerTarget(previous => previous?.sessionId === sessionId && previous.assistantId === activeAssistantId ? null : previous);
+        setStopPendingId(previous => previous === activeAssistantId ? null : previous);
+        if (!activeExecutions.has(sessionId)) await onRefreshSession(sessionId);
+      }
+    } catch (error) {
+      setStopPendingId(previous => previous === activeAssistantId ? null : previous);
+      window.alert(error instanceof Error ? error.message : '请求停止失败');
+    }
   };
 
   /** 多技能串行流水线：每个技能独立生成一条 assistant 消息，前一步输出传给下一步 */
@@ -545,12 +536,10 @@ export function useChatController({
   ) => {
     let previousOutput = '';
     let contextMessages = [...baseMessages];
-    const controller = new AbortController();
 
     for (let i = 0; i < orderedSkills.length; i++) {
       const skill = orderedSkills[i];
       const assistantId = createMessageId(`pipeline-${i}`);
-      markSessionRunning(sessionId, { assistantId, controller, model });
 
       const placeholder: Message = {
         id: assistantId,
@@ -562,43 +551,10 @@ export function useChatController({
       };
       onSendMessage(sessionId, placeholder);
 
-      let finalContent = '';
-      const updater = makeUpdater(sessionId, assistantId);
-      try {
-        await api.streamChat(
-          contextMessages,
-          (content, thinking, steps, confirmation, references, mermaid) => {
-            finalContent = content;
-            updater(
-              content,
-              thinking,
-              steps,
-              confirmation,
-              references,
-              mermaid,
-            );
-          },
-          sessionId,
-          assistantId,
-          previousOutput || undefined,
-          skill.id,
-          controller.signal,
-          model,
-          runtimeMode,
-        );
-      } catch {
-        delete thinkingLogsRef.current[assistantId];
-        break;
-      }
-      delete thinkingLogsRef.current[assistantId];
-      previousOutput = finalContent;
-      contextMessages = [
-        ...contextMessages,
-        { ...placeholder, content: finalContent },
-      ];
-    }
-    if (activeExecutions.get(sessionId)?.controller === controller) {
-      markSessionRunning(sessionId);
+      const { outcome, content } = await runSingleSkill(sessionId, contextMessages, assistantId, previousOutput || undefined, skill.id);
+      if (outcome !== 'completed') break;
+      previousOutput = content;
+      contextMessages = [...contextMessages, { ...placeholder, content }];
     }
   };
 
@@ -890,6 +846,7 @@ export function useChatController({
     setInput,
     activeSessionRunning,
     activeSessionCanStop,
+    stopping,
     steerAvailable,
     effectiveDeliveryMode,
     deliveryMode,

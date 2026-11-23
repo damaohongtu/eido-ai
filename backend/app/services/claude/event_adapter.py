@@ -3,6 +3,8 @@
 import json
 import logging
 
+from app.services.claude.subagents import SubagentTasks
+
 logger = logging.getLogger(__name__)
 
 
@@ -11,8 +13,9 @@ def _serialize_log_value(value):
 
 
 class ClaudeEventAdapter:
-    def __init__(self):
+    def __init__(self, active_ids: set[str] | None = None) -> None:
         self.streamed_text = False
+        self.tasks = SubagentTasks(active_ids)
 
     def log_message(self, message: object) -> None:
         """将完整 SDK 消息写入日志，便于按 traceId 追踪执行过程。"""
@@ -112,11 +115,12 @@ class ClaudeEventAdapter:
 
         events: list[dict] = []
         # Subagent deltas are not the top-level answer.
-        if getattr(message, "parent_tool_use_id", None):
-            return events
+        if parent := getattr(message, "parent_tool_use_id", None):
+            return self.tasks.child_message(parent)
         if isinstance(message, StreamEvent):
             event = message.event
             if event.get("type") == "message_start":
+                self.tasks.parent_reply_started()
                 self.streamed_text = False
             if event.get("type") == "content_block_delta":
                 delta = event.get("delta", {})
@@ -125,10 +129,14 @@ class ClaudeEventAdapter:
                     events.append({"type": "content", "content": delta["text"]})
             return events
         if isinstance(message, AssistantMessage):
+            self.tasks.parent_reply_started()
             for block in message.content:
                 if isinstance(block, TextBlock) and block.text and not self.streamed_text:
                     events.append({"type": "content", "content": block.text})
                 elif isinstance(block, ToolUseBlock):
+                    if block.name == "Agent":
+                        events.extend(self.tasks.request(block))
+                        continue
                     events.append(
                         {
                             "type": "thinking",
@@ -140,6 +148,9 @@ class ClaudeEventAdapter:
             if isinstance(message.content, list):
                 for block in message.content:
                     if isinstance(block, ToolResultBlock):
+                        if block.tool_use_id in self.tasks.cards:
+                            events.extend(self.tasks.tool_result(block, message.tool_use_result))
+                            continue
                         raw = block.content
                         content_str = (
                             raw if isinstance(raw, str) else (str(raw) if raw is not None else "")
@@ -150,11 +161,14 @@ class ClaudeEventAdapter:
                         events.append({"type": "thinking", "content": hint})
 
         elif isinstance(message, SystemMessage):
+            if message.subtype.startswith("task_"):
+                return self.tasks.lifecycle(message)
             if message.subtype == "compact_boundary":
                 events.append({"type": "thinking", "content": "上下文已压缩，继续当前任务…"})
             if message.subtype == "status" and message.data.get("status") == "compacting":
                 events.append({"type": "thinking", "content": "正在压缩上下文并保留任务进度…"})
             if message.subtype == "init":
+                self.tasks.parent_reply_started()
                 tools = message.data.get("tools", [])
                 if tools:
                     tool_list = ", ".join(tools[:6]) + ("…" if len(tools) > 6 else "")

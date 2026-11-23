@@ -24,6 +24,8 @@ class ChatStreamState:
     references: list = field(default_factory=list)
     mermaid: str = ""
     error: str = ""
+    subagents: dict[str, dict[str, str]] = field(default_factory=dict)
+    stopped: bool = False
 
     @property
     def content(self) -> str:
@@ -38,6 +40,11 @@ class ChatStreamState:
                 "executionSteps": self.steps,
                 "references": self.references,
                 "workflowMermaid": self.mermaid,
+                "subagents": list(self.subagents.values()),
+                "stopped": self.stopped,
+                "childStatusUnknown": any(
+                    row["status"] in {"requested", "running"} for row in self.subagents.values()
+                ),
             }.items()
             if value
         }
@@ -60,6 +67,17 @@ class ChatStreamState:
             self.parts.append(event.get("content", ""))
         elif kind == "thinking":
             self._set_thinking(event.get("content") or "")
+        elif kind == "subagent":
+            self.subagents[data["id"]] = data
+        elif kind == "turn_stopped":
+            self.stopped = True
+            self.subagents = {
+                key: {**card, "status": "stopped"}
+                if card["status"] in {"requested", "running"}
+                else card
+                for key, card in self.subagents.items()
+            }
+            self._set_thinking("已停止")
         elif kind == "workflow_graph" and data.get("format") == "mermaid":
             self.mermaid = data.get("content") or self.mermaid
         elif kind == "steps":

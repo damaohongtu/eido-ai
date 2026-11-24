@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from app.core.auth import get_current_user_id
 from app.core.config import settings
 from app.services.chat.execution_guard import get_chat_execution_guard
-from app.services.chat.session_store import get_chat_session_store
+from app.services.chat.session_store import ProtectedTurnMessage, get_chat_session_store
 from app.services.chat.session_workspace import (
     get_session_workspace_manager,
     validate_session_id,
@@ -90,7 +90,7 @@ async def list_sessions(
         try:
             validate_project_id(project_id)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=str(e)) from e
         if store.get_project(user_id, project_id) is None:
             raise HTTPException(status_code=404, detail="项目不存在")
     return store.list_sessions(user_id, project_id=project_id, unassigned=unassigned)
@@ -109,7 +109,7 @@ async def create_session(
         try:
             validate_project_id(body.project_id)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=str(e)) from e
         # 先做归属检查，避免持有一个不属于当前用户的 Project 锁；取得共享
         # 租约后仍会再次校验，以覆盖检查与加锁之间的删除/归档窗口。
         project = store.get_project(user_id, body.project_id)
@@ -167,7 +167,7 @@ async def get_session_detail(
     try:
         validate_session_id(session_id)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     store = get_chat_session_store()
     sess = store.get_session(user_id, session_id)
     if sess is None:
@@ -186,7 +186,7 @@ async def patch_session(
     try:
         validate_session_id(session_id)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     # 保留显式传入的 null，允许把 skill_id/project_id 清空。
     fields = body.model_dump(exclude_unset=True)
     if "model" in fields:
@@ -203,7 +203,7 @@ async def patch_session(
         try:
             validate_project_id(target_project_id)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=str(e)) from e
         target_project = store.get_project(user_id, target_project_id)
         if target_project is None:
             raise HTTPException(status_code=404, detail="目标项目不存在")
@@ -269,7 +269,7 @@ async def delete_session(
     try:
         validate_session_id(session_id)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     store = get_chat_session_store()
     if store.get_session(user_id, session_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -307,20 +307,26 @@ async def append_message(
     try:
         validate_session_id(session_id)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     if body.role not in ("user", "assistant", "system"):
         raise HTTPException(status_code=400, detail="role 必须是 user/assistant/system")
 
+    if body.extra and "turnOutcome" in body.extra:
+        raise HTTPException(status_code=400, detail="turnOutcome 由服务端设置")
+
     store = get_chat_session_store()
-    msg = store.append_message(
-        user_id,
-        session_id,
-        role=body.role,
-        content=body.content,
-        extra=body.extra,
-        message_id=body.id,
-    )
+    try:
+        msg = store.append_message(
+            user_id,
+            session_id,
+            role=body.role,
+            content=body.content,
+            extra=body.extra,
+            message_id=body.id,
+        )
+    except ProtectedTurnMessage as exc:
+        raise HTTPException(status_code=409, detail="不能覆盖已保存的对话结果") from exc
     if msg is None:
         raise HTTPException(status_code=404, detail="会话不存在或不属于当前用户")
     return msg

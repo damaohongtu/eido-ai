@@ -283,7 +283,7 @@ interface Message {
 持久化边界也在此接口内部：
 - 请求进入后，后端保存本轮最新 `user` 消息
 - SSE 透传过程中，后端累积 assistant 的最终 `content`、`thinking`、`executionSteps`、`references`、`workflowMermaid` 等字段
-- 流结束、异常或客户端中断时，后端保存本轮 `assistant` 最终状态
+- 执行结束或异常时，后端保存本轮 `assistant` 最终状态。旧版非续接请求断开时仍结束执行并保存已有输出。
 - 前端只传 `message.id` 与 `assistant_message_id` 用于幂等写入，不主动调用 `/sessions/{id}/messages` 保存聊天内容
 
 请求：
@@ -338,7 +338,19 @@ Agent 模式允许 Claude Code 按需委派，不保证每轮都会启动子代�
 
 `requested` 仅表示请求调用；`running` 表示已观察到原生执行；`completed`、`failed`、`stopped` 是子任务终态。`summary` 可选，是显示预览，不会再次注入主模型。主回复仍由 Claude Code 自己生成，子任务结束不等于整轮结束。历史消息的 `extra.subagents` 保存最后观察到的状态；若连接中断且子任务终态未获确认，`extra.childStatusUnknown` 为 `true`。后台子任务结束后若未收到主会话续答，返回错误而不发送 `workflow_complete`。
 
-`POST /chat/stop` 接受 `{"session_id":"…","assistant_message_id":"…"}`。只停止当前用户该会话中匹配的活动轮次，不删除排队消息；`stopping` 表示请求已接收，`not_running` 表示目标轮次已不再执行。会话不属于当前用户时返回 404。流中的 `turn_stopped` 或持久化的 `extra.stopped` 才表示已确认停止；`[DONE]`、浏览器断线或切换会话都不是停止回执。已发生的外部操作不会回滚。
+`POST /chat/stop` 接受 `{"session_id":"…","assistant_message_id":"…"}`。只停止当前用户该会话中匹配的活动轮次，不删除排队消息；`stopping` 表示请求已接收，`not_running` 表示目标轮次已不再执行。会话不属于当前用户时返回 404。续接流的 `terminal: "stopped"`、旧版流的 `turn_stopped` 或持久化的 `extra.stopped` 表示已确认停止；`[DONE]`、浏览器断线或切换会话都不是停止回执。已发生的外部操作不会回滚。
+
+### 对话断线续接
+
+PC/H5 在 `POST /chat/chat` 中发送 `reconnectable: true`。服务器接受后，断开 SSE 只会关闭观察连接，不会取消 Claude Code 执行。旧客户端不传该字段时保留原流式行为。
+
+`GET /chat/stream?session_id=…&assistant_message_id=…` 只读取当前用户的指定轮次，不会发送新的用户消息或重复执行工具。`GET /chat/queue/{session_id}` 的 `active_reconnectable` 与 `active_assistant_message_id` 用于刷新时找到可续接的活动轮次。其他轮次继续通过会话历史查询结果。
+
+```json
+{"type":"turn_snapshot","data":{"content":"已生成的正文","extra":{},"terminal":null}}
+```
+
+收到 `turn_snapshot` 时替换整条 assistant 消息的内容和执行详情，后续增量再追加。初次重连、观察者落后于保留窗口或轮次结束时均可收到快照。`terminal` 为 `completed`、`stopped` 或 `failed` 表示终态；服务端先尝试保存再发布，保存失败只报告 `failed`。`[DONE]` 和 EOF 不是终态。已保存的轮次可用相同 GET 读取；没有可读取的轮次或不属于当前用户时返回 404。网关限制重连观察连接的数量，达到用户上限返回 429，达到网关上限返回 503；均不影响已接受的执行。沙箱进程重启后不会自动重跑未完成的轮次。
 
 ### `GET /chat/models`
 

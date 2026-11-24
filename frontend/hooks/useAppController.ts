@@ -510,6 +510,7 @@ export function useAppController(options: { referencesOpen?: boolean } = {}) {
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id === sessionId) {
+          if (s.messages.some(message => message.id === msg.id)) return s;
           const messages = [...s.messages, msg];
           let title = s.title;
           const isFirstUserMsg =

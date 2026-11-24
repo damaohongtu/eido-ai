@@ -628,6 +628,7 @@ def test_chat_control_queues_for_owned_active_session_and_reports_status(
         assert status.json() == {
             "active": True,
             "active_assistant_message_id": None,
+            "active_reconnectable": False,
             "steer_available": False,
             "count": 1,
             "items": [

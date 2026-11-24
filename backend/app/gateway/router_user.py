@@ -16,7 +16,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.core.auth import get_current_user_id
-from app.gateway.proxy import proxy_request
+from app.gateway.proxy import proxy_chat_observer, proxy_request
 from app.gateway.sandbox_manager import get_sandbox_manager
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,11 @@ async def resolve_user_id(user_id: str = Depends(get_current_user_id)) -> str:
 async def proxy_chat_chat(request: Request, user_id: str = Depends(resolve_user_id)):
     handle = await get_sandbox_manager().ensure_running(user_id)
     return await proxy_request(request, handle, upstream_path="/api/v1/chat/chat")
+
+
+@router.get("/chat/stream")
+async def proxy_chat_stream(request: Request, user_id: str = Depends(resolve_user_id)):
+    return await proxy_chat_observer(request, user_id)
 
 
 @router.post("/chat/completions")

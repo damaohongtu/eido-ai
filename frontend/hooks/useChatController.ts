@@ -138,8 +138,10 @@ export function useChatController({
   );
   const [serverTarget, setServerTarget] = useState<{ sessionId: string; assistantId: string } | null>(null);
   const [stopPendingId, setStopPendingId] = useState<string | null>(null);
-  const activeAssistantId = session && (activeExecutions.get(session.id)?.assistantId ||
-    (serverTarget?.sessionId === session.id ? serverTarget.assistantId : undefined));
+  const activeAssistantId = session && (
+    (serverTarget?.sessionId === session.id ? serverTarget.assistantId : undefined) ||
+    activeExecutions.get(session.id)?.assistantId
+  );
   const activeSessionRunning = Boolean(session && (activeAssistantId || runningSessionIds.has(session.id) || persistedSessionRunning));
   const activeSessionCanStop = Boolean(activeAssistantId);
   const stopping = Boolean(activeAssistantId && stopPendingId === activeAssistantId);
@@ -202,8 +204,10 @@ export function useChatController({
     sessionId: string,
     execution?: ActiveExecution,
   ) => {
-    if (execution) activeExecutions.set(sessionId, execution);
-    else activeExecutions.delete(sessionId);
+    if (execution) {
+      activeExecutions.set(sessionId, execution);
+      setServerTarget(previous => previous?.sessionId === sessionId ? null : previous);
+    } else activeExecutions.delete(sessionId);
     publishExecutions();
   };
 
@@ -253,15 +257,56 @@ export function useChatController({
     const sessionId = session.id;
     let cancelled = false;
     let syncing = false;
+    let needsHistory = false;
+    let observer: { assistantId: string; controller: AbortController } | undefined;
+    const attach = async (assistantId: string) => {
+      if (observer?.assistantId === assistantId || activeExecutions.get(sessionId)?.assistantId === assistantId) return;
+      observer?.controller.abort();
+      const controller = new AbortController();
+      observer = { assistantId, controller };
+      let inserted = false;
+      try {
+        const outcome = await api.observeChat(sessionId, assistantId, update => {
+          if (cancelled || controller.signal.aborted) return;
+          if (!inserted && !visibleMessageIdsRef.current.has(assistantId)) {
+            inserted = true;
+            onSendMessage(sessionId, {
+              id: assistantId, role: 'assistant', content: '', timestamp: Date.now(), ...update,
+            });
+          } else {
+            onUpdateMessage(sessionId, assistantId, update);
+          }
+        }, controller.signal, runtimeMode);
+        if (outcome !== 'unconfirmed' && !cancelled && !controller.signal.aborted) {
+          setServerTarget(previous => previous?.sessionId === sessionId && previous.assistantId === assistantId ? null : previous);
+        }
+      } catch (error) {
+        if (!cancelled) console.warn('读取重连后的会话失败:', error);
+      } finally {
+        if (observer?.controller === controller) observer = undefined;
+        if (!cancelled) needsHistory = true;
+      }
+    };
     const syncStatus = async (reconcile = false) => {
+      needsHistory ||= reconcile;
       if (cancelled || syncing) return;
       syncing = true;
+      const readerAtRequest = activeExecutions.get(sessionId);
       try {
         const status = await api.getChatQueue(sessionId);
         if (cancelled) return;
+        const currentReader = activeExecutions.get(sessionId);
+        // A response sampled before a new local submission cannot choose its Stop target.
+        if (currentReader && currentReader !== readerAtRequest) return;
         setServerSteerAvailable(status.steer_available);
         const target = status.active && status.active_assistant_message_id;
         setServerTarget(target ? { sessionId, assistantId: target } : null);
+        if (!status.active && observer) {
+          observer.controller.abort();
+          observer = undefined;
+          needsHistory = true;
+        }
+        if (target && status.active_reconnectable) void attach(target);
 
         status.items.forEach((item) => {
           if (visibleMessageIdsRef.current.has(item.message_id)) {
@@ -294,11 +339,18 @@ export function useChatController({
         const previousStatus = lastQueueStatusRef.current[sessionId];
         const staleStreaming = !status.active && [...visibleMessagesRef.current.values()].some(message => message.streaming);
         const changed = previousStatus !== undefined && previousStatus !== statusSignature;
-        if ((!activeExecutions.has(sessionId) && (changed || staleStreaming)) || (reconcile && !status.active)) {
-          await onRefreshSession(sessionId);
+        needsHistory ||= changed || staleStreaming;
+        lastQueueStatusRef.current[sessionId] = statusSignature;
+        if (needsHistory && !activeExecutions.has(sessionId) && !observer) {
+          needsHistory = false;
+          try {
+            await onRefreshSession(sessionId);
+          } catch (error) {
+            needsHistory = true;
+            console.warn('刷新会话历史失败:', error);
+          }
           if (cancelled) return;
         }
-        lastQueueStatusRef.current[sessionId] = statusSignature;
 
         if (
           !activeExecutions.has(sessionId) &&
@@ -317,11 +369,21 @@ export function useChatController({
       }
     };
     syncQueueRef.current = { sessionId, sync: () => syncStatus(true) };
-    void syncStatus();
+    const reconcile = () => void syncStatus(true);
+    reconcile();
     const timer = window.setInterval(syncStatus, 2500);
+    const disconnect = () => observer?.controller.abort();
+    window.addEventListener('online', reconcile);
+    window.addEventListener('pageshow', reconcile);
+    window.addEventListener('pagehide', disconnect);
     return () => {
       cancelled = true;
+      disconnect();
+      window.removeEventListener('pagehide', disconnect);
+      if (syncQueueRef.current?.sessionId === sessionId) syncQueueRef.current = null;
       window.clearInterval(timer);
+      window.removeEventListener('online', reconcile);
+      window.removeEventListener('pageshow', reconcile);
       setServerSteerAvailable(false);
     };
   }, [session?.id]);
@@ -490,24 +552,22 @@ export function useChatController({
     sessionId: string, msgs: Message[], assistantId: string, context?: string, skillId?: string,
   ) => {
     const controller = new AbortController();
-    let thinkingLog: string[] = [];
     let content = '';
     markSessionRunning(sessionId, { assistantId, controller, model });
-    try {
-      const outcome = await api.streamChat(msgs, update => {
-        if (update.thinking && update.thinking !== thinkingLog.at(-1)) thinkingLog = [...thinkingLog, update.thinking];
-        content = update.content ?? content;
-        onUpdateMessage(sessionId, assistantId, { ...update, thinkingLog });
-      }, sessionId, assistantId, context, skillId, controller.signal, model, runtimeMode);
-      if (outcome === 'unconfirmed') {
-        if (syncQueueRef.current?.sessionId === sessionId) await syncQueueRef.current.sync();
-      } else {
-        setServerTarget(previous => previous?.sessionId === sessionId && previous.assistantId === assistantId ? null : previous);
-      }
-      return { outcome, content };
-    } finally {
+    const outcome = await api.streamChat(msgs, update => {
+      content = update.content ?? content;
+      onUpdateMessage(sessionId, assistantId, update);
+    }, sessionId, assistantId, context, skillId, controller.signal, model, runtimeMode).finally(() => {
       if (activeExecutions.get(sessionId)?.controller === controller) markSessionRunning(sessionId);
+    });
+    if (outcome === 'unconfirmed') {
+      if (!controller.signal.aborted && syncQueueRef.current?.sessionId === sessionId) {
+        void syncQueueRef.current.sync();
+      }
+    } else {
+      setServerTarget(previous => previous?.sessionId === sessionId && previous.assistantId === assistantId ? null : previous);
     }
+    return { outcome, content };
   };
 
   /** Keep reading SSE: the stop response acknowledges the request, not the outcome. */

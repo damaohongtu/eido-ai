@@ -11,7 +11,11 @@ from app.core.logging_context import reset_session_id, set_session_id
 from app.schemas.chat import ChatRequest, Message
 from app.services.chat.events import ChatEvent, ChatStreamState, StreamSignal
 from app.services.chat.execution_guard import ChatExecutionGuard, TurnStop, get_chat_execution_guard
-from app.services.chat.session_store import ChatSessionStore, get_chat_session_store
+from app.services.chat.session_store import (
+    ChatSessionStore,
+    ProtectedTurnMessage,
+    get_chat_session_store,
+)
 from app.services.chat.session_workspace import get_session_workspace_manager, validate_session_id
 from app.services.claude import runtime as claude_runtime
 from app.services.claude.execution_profile import resolve_runtime_mode
@@ -78,12 +82,17 @@ class ChatTurn:
     store: ChatSessionStore
     guard: ChatExecutionGuard
     _closed: bool = field(default=False, init=False)
+    _shutting_down: bool = field(default=False, init=False)
+
+    def request_shutdown(self) -> None:
+        self._shutting_down = True
+        self.stop.request()
 
     @property
     def assistant_id(self) -> str:
         return self.stop.assistant_id
 
-    def close(self, state: ChatStreamState | None = None) -> None:
+    def close(self, state: ChatStreamState | None = None, *, reconnectable: bool = False) -> None:
         if self._closed:
             return
         self._closed = True
@@ -93,8 +102,10 @@ class ChatTurn:
             state.apply({"type": "turn_stopped"})
         try:
             extra = state.extra()
+            if reconnectable:
+                extra = {**extra, "turnOutcome": state.outcome}
             if state.content or extra:
-                self.store.append_message(
+                saved = self.store.append_message(
                     self.user_id,
                     self.session_id,
                     message_id=self.assistant_id,
@@ -102,13 +113,25 @@ class ChatTurn:
                     content=state.content,
                     extra=extra,
                 )
+                if reconnectable and saved is None:
+                    raise RuntimeError("无法保存轮次结果")
+        except Exception:
+            if reconnectable:
+                state.stopped = False
+                state.record_error("无法保存轮次结果", stream_failed=True)
+            raise
         finally:
             if not self.stop.cleanup_failed:
-                _release_turn(self.guard, self.user_id, self.session_id)
+                if self._shutting_down:
+                    self.guard.release(self.session_id)
+                else:
+                    _release_turn(self.guard, self.user_id, self.session_id)
 
-    async def events(self) -> AsyncGenerator[ChatEvent, None]:
+    async def events(
+        self, *, state: ChatStreamState | None = None, reconnectable: bool = False
+    ) -> AsyncGenerator[ChatEvent, None]:
         token = set_session_id(self.session_id)
-        state = ChatStreamState()
+        state = state or ChatStreamState()
         try:
             if not self.stop.requested:
                 async with aclosing(
@@ -131,17 +154,20 @@ class ChatTurn:
                             state.apply(event)
                             if event["type"] == "turn_stopped":
                                 break
+                            if reconnectable and event["type"] in {"workflow_complete", "error"}:
+                                continue
                         yield event
         except Exception as exc:
             logger.exception("流式对话失败 session=%s", self.session_id)
-            state.record_error(str(exc), stream_failed=True)
-            raise
+            state.record_error("执行失败" if reconnectable else str(exc), stream_failed=True)
+            if not reconnectable:
+                raise
         finally:
             try:
-                self.close(state)
+                self.close(state, reconnectable=reconnectable)
             finally:
                 reset_session_id(token)
-        if state.stopped:
+        if state.stopped and not reconnectable:
             yield {"type": "turn_stopped"}
         yield StreamSignal.DONE
 
@@ -240,6 +266,9 @@ def prepare_chat_turn(
             store=store,
             guard=guard,
         )
+    except ProtectedTurnMessage as exc:
+        _release_turn(guard, user_id, session_id)
+        raise ChatTurnRejected("conflict", str(exc)) from exc
     except BaseException:
         _release_turn(guard, user_id, session_id)
         raise

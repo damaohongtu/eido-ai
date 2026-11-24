@@ -36,6 +36,10 @@ class ProjectQuotaExceededError(ValueError):
     """A Project file mutation would exceed a configured persistent-data quota."""
 
 
+class ProtectedTurnMessage(ValueError):
+    """A manual message write conflicts with a server-owned turn result."""
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1391,6 +1395,15 @@ class ChatSessionStore:
                 is not None
             )
 
+    def get_assistant_message(self, user_id: str, session_id: str, assistant_id: str) -> dict | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT m.* FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id "
+                "WHERE s.user_id=? AND m.session_id=? AND m.id=? AND m.role='assistant'",
+                (user_id, session_id, assistant_id),
+            ).fetchone()
+            return _message_row_to_dict(row) if row else None
+
     def list_messages(
         self, session_id: str, *, user_id: Optional[str] = None, limit: Optional[int] = None
     ) -> list[dict]:
@@ -1433,7 +1446,7 @@ class ChatSessionStore:
             ).fetchone()
             if not session:
                 return None
-            conn.execute(
+            written = conn.execute(
                 """
                 INSERT INTO chat_messages
                     (id, session_id, role, content, extra_json, created_at)
@@ -1442,6 +1455,9 @@ class ChatSessionStore:
                     role = excluded.role,
                     content = excluded.content,
                     extra_json = excluded.extra_json
+                WHERE CASE WHEN json_valid(chat_messages.extra_json)
+                    THEN json_type(chat_messages.extra_json, '$.turnOutcome') IS NULL
+                    ELSE 1 END
                 """,
                 (
                     mid,
@@ -1452,6 +1468,8 @@ class ChatSessionStore:
                     now,
                 ),
             )
+            if written.rowcount == 0:
+                raise ProtectedTurnMessage("不能覆盖已保存的对话结果")
             conn.execute(
                 "UPDATE chat_sessions SET updated_at = ? WHERE id = ? AND user_id = ?",
                 (now, session_id, user_id),

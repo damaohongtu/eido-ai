@@ -33,6 +33,7 @@ class ChatRequest(BaseModel):
         None, max_length=200, description="Claude 模型；省略使用服务端默认值"
     )
     runtime_mode: Optional[Literal["qa", "agent"]] = None
+    reconnectable: bool = False
 
 
 class ChatCompletionRequest(ChatRequest):

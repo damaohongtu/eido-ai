@@ -11,11 +11,14 @@ Reverse proxy helpers — gateway → per-user sandbox container.
 from __future__ import annotations
 
 import logging
+from contextlib import AsyncExitStack, aclosing
 from typing import AsyncIterator, Optional
 
 import httpx
+from anyio import move_on_after
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from app.core.api_key import API_KEY_HEADER
 from app.core.logging_context import TRACE_ID_HEADER, get_trace_id
@@ -40,6 +43,11 @@ _HOP_BY_HOP = {
 
 
 _client: Optional[httpx.AsyncClient] = None
+_observer_client: Optional[httpx.AsyncClient] = None
+_OBSERVER_TOTAL_LIMIT = 32
+_OBSERVER_USER_LIMIT = 4
+_OBSERVER_READ_TIMEOUT = 45.0  # The sandbox emits a heartbeat every 12 seconds.
+_observers: dict[str, int] = {}
 
 
 def get_proxy_client() -> httpx.AsyncClient:
@@ -53,11 +61,25 @@ def get_proxy_client() -> httpx.AsyncClient:
     return _client
 
 
+def get_observer_client() -> httpx.AsyncClient:
+    global _observer_client
+    if _observer_client is None:
+        _observer_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=5.0, read=_OBSERVER_READ_TIMEOUT, write=60.0, pool=5.0),
+            limits=httpx.Limits(max_connections=_OBSERVER_TOTAL_LIMIT),
+            follow_redirects=False,
+            trust_env=False,
+        )
+    return _observer_client
+
+
 async def close_proxy_client() -> None:
-    global _client
-    if _client is not None:
-        await _client.aclose()
-        _client = None
+    global _client, _observer_client
+    async with AsyncExitStack() as cleanup:
+        for client in (_client, _observer_client):
+            if client is not None:
+                cleanup.push_async_callback(client.aclose)
+        _client = _observer_client = None
 
 
 _STRIP_INCOMING = {
@@ -108,13 +130,77 @@ async def _aiter_request_body(request: Request) -> AsyncIterator[bytes]:
             yield chunk
 
 
+class _ProxyStream(StreamingResponse):
+    def __init__(
+        self, upstream: httpx.Response, headers: dict[str, str], cleanup: AsyncExitStack
+    ) -> None:
+        super().__init__(upstream.aiter_raw(), status_code=upstream.status_code, headers=headers)
+        self._cleanup = cleanup.pop_all()
+
+    async def stream_response(self, send: Send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._cleanup.aclose()
+
+
+async def _close_upstream(upstream: httpx.Response) -> None:
+    with move_on_after(5, shield=True):
+        await upstream.aclose()
+
+
+def _admit_observer(user_id: str) -> None:
+    # Admission and release do not await; both run on the gateway event loop.
+    count = _observers.get(user_id, 0)
+    if count >= _OBSERVER_USER_LIMIT:
+        raise HTTPException(429, "Too many reconnect observers for this user")
+    if sum(_observers.values()) >= _OBSERVER_TOTAL_LIMIT:
+        raise HTTPException(503, "Reconnect observer capacity reached")
+    _observers[user_id] = count + 1
+
+
+def _release_observer(user_id: str) -> None:
+    count = _observers[user_id]
+    if count == 1:
+        del _observers[user_id]
+    else:
+        _observers[user_id] = count - 1
+
+
+async def proxy_chat_observer(request: Request, user_id: str) -> Response:
+    from app.gateway.sandbox_manager import get_sandbox_manager
+
+    async with AsyncExitStack() as cleanup:
+        _admit_observer(user_id)
+        cleanup.callback(_release_observer, user_id)
+        handle = await get_sandbox_manager().ensure_running(user_id)
+        return await _proxy_request(
+            request, handle, "/api/v1/chat/stream", get_observer_client(), cleanup
+        )
+
+
 async def proxy_request(
     request: Request,
     handle: SandboxHandle,
     *,
     upstream_path: str,
 ) -> Response:
-    """通用反代：根据 Accept / Content-Type 自动选择 streaming 或 buffered 模式。"""
+    """通用反代：根据上游响应头自动选择 streaming 或 buffered 模式。"""
+    async with AsyncExitStack() as cleanup:
+        return await _proxy_request(request, handle, upstream_path, get_proxy_client(), cleanup)
+
+
+async def _proxy_request(
+    request: Request,
+    handle: SandboxHandle,
+    upstream_path: str,
+    client: httpx.AsyncClient,
+    cleanup: AsyncExitStack,
+) -> Response:
     upstream_url = f"{handle.base_url}{upstream_path}"
     if request.url.query:
         upstream_url = f"{upstream_url}?{request.url.query}"
@@ -126,11 +212,6 @@ async def proxy_request(
     headers["Accept-Encoding"] = "identity"
     method = request.method.upper()
 
-    accept = request.headers.get("accept", "")
-    is_sse = "text/event-stream" in accept
-
-    client = get_proxy_client()
-
     body_iter: AsyncIterator[bytes] | None = None
     if method not in ("GET", "HEAD", "DELETE"):
         body_iter = _aiter_request_body(request)
@@ -138,33 +219,41 @@ async def proxy_request(
     from app.gateway.sandbox_manager import get_sandbox_manager
 
     manager = get_sandbox_manager()
+    # retain increments before touching the registry, which can itself fail.
+    cleanup.callback(manager.release, handle.user_id)
     manager.retain(handle.user_id)
+    upstream_resp = await _send_upstream(client, method, upstream_url, headers, body_iter, handle)
+    cleanup.push_async_callback(_close_upstream, upstream_resp)
+    return await _proxy_response(upstream_resp, cleanup)
+
+
+async def _send_upstream(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: AsyncIterator[bytes] | None,
+    handle: SandboxHandle,
+) -> httpx.Response:
     try:
-        req = client.build_request(
-            method=method,
-            url=upstream_url,
-            headers=headers,
-            content=body_iter,
-        )
-        upstream_resp = await client.send(req, stream=True)
+        req = client.build_request(method=method, url=url, headers=headers, content=body)
+        return await client.send(req, stream=True)
     except httpx.ConnectError as e:
-        manager.invalidate_health(handle.user_id)
-        manager.release(handle.user_id)
-        logger.warning(f"sandbox 不可达 {upstream_url}: {e}")
-        raise HTTPException(status_code=502, detail=f"sandbox 不可达: {e}")
+        from app.gateway.sandbox_manager import get_sandbox_manager
+
+        get_sandbox_manager().invalidate_health(handle.user_id)
+        logger.warning(f"sandbox 不可达 {url}: {e}")
+        raise HTTPException(status_code=502, detail=f"sandbox 不可达: {e}") from e
     except httpx.HTTPError as e:
-        manager.release(handle.user_id)
-        logger.warning(f"代理失败 {upstream_url}: {e}")
-        raise HTTPException(status_code=502, detail=f"代理失败: {e}")
+        logger.warning(f"代理失败 {url}: {e}")
+        raise HTTPException(status_code=502, detail=f"代理失败: {e}") from e
 
-    except BaseException:
-        manager.release(handle.user_id)
-        raise
 
+async def _proxy_response(upstream_resp: httpx.Response, cleanup: AsyncExitStack) -> Response:
     response_headers = _filter_response_headers(upstream_resp)
 
     upstream_ct = upstream_resp.headers.get("content-type", "")
-    is_event_stream = is_sse or "text/event-stream" in upstream_ct
+    is_event_stream = "text/event-stream" in upstream_ct
     is_file_response = "content-disposition" in upstream_resp.headers
     try:
         content_length = int(upstream_resp.headers.get("content-length", "0"))
@@ -175,35 +264,15 @@ async def proxy_request(
     if streaming:
         if is_event_stream:
             # SSE 必须的几条 header
-            response_headers["Cache-Control"] = "no-cache, no-transform"
+            response_headers.setdefault("cache-control", "no-store, no-transform")
             response_headers["X-Accel-Buffering"] = "no"
             response_headers.setdefault("Connection", "keep-alive")
 
-        async def streaming_iter() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in upstream_resp.aiter_raw():
-                    if chunk:
-                        yield chunk
-            finally:
-                await upstream_resp.aclose()
-                manager.release(handle.user_id)
+        return _ProxyStream(upstream_resp, response_headers, cleanup)
 
-        return StreamingResponse(
-            streaming_iter(),
-            status_code=upstream_resp.status_code,
-            headers=response_headers,
-            media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
-        )
-
-    try:
-        body = await upstream_resp.aread()
-        response_headers.pop("content-encoding", None)
-        return Response(
-            content=body, status_code=upstream_resp.status_code, headers=response_headers
-        )
-    finally:
-        await upstream_resp.aclose()
-        manager.release(handle.user_id)
+    body = await upstream_resp.aread()
+    response_headers.pop("content-encoding", None)
+    return Response(content=body, status_code=upstream_resp.status_code, headers=response_headers)
 
 
 async def proxy_internal_post(

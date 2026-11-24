@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any
+from typing import Any, Literal
 
 
 class StreamSignal(Enum):
@@ -26,6 +26,13 @@ class ChatStreamState:
     error: str = ""
     subagents: dict[str, dict[str, str]] = field(default_factory=dict)
     stopped: bool = False
+    completed: bool = False
+
+    @property
+    def outcome(self) -> Literal["completed", "stopped", "failed"]:
+        if self.stopped:
+            return "stopped"
+        return "completed" if self.completed and not self.error else "failed"
 
     @property
     def content(self) -> str:
@@ -107,6 +114,7 @@ class ChatStreamState:
                 self._set_thinking(data["thinking"])
             self.references = data.get("references") or self.references
         elif kind == "workflow_complete":
+            self.completed = True
             for step in self.steps:
                 step["status"] = "completed"
             self.references = data.get("references") or self.references

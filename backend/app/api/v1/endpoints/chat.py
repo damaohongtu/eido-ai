@@ -16,6 +16,7 @@ from app.core.logging_context import reset_session_id, set_session_id
 from app.schemas.chat import ChatCompletionRequest, ChatControlRequest, ChatRequest, ChatStopRequest
 from app.services.chat.events import ChatEvent, StreamSignal
 from app.services.chat.execution_guard import get_chat_execution_guard
+from app.services.chat.reconnect import reconnectable_turns, snapshot
 from app.services.chat.session_store import get_chat_session_store
 from app.services.chat.session_workspace import (
     get_session_workspace_manager,
@@ -158,9 +159,46 @@ def _complete_chat(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         reset_session_id(token)
-    response = _ChatResponse(turn)
+    if request.reconnectable:
+        buffer = reconnectable_turns.start(turn)
+        response = _observer_response(buffer.events(start_at_beginning=True))
+    else:
+        response = _ChatResponse(turn)
     response.headers["X-Session-Id"] = turn.session_id
     return response
+
+
+def _observer_response(events: AsyncGenerator[ChatEvent, None]) -> StreamingResponse:
+    return StreamingResponse(
+        _sse(events), media_type="text/event-stream",
+        headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/stream")
+async def observe_chat(
+    session_id: str, assistant_message_id: str, user_id: str = Depends(get_current_user_id)
+) -> StreamingResponse:
+    try:
+        validate_session_id(session_id)
+        validate_session_id(assistant_message_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    buffer = reconnectable_turns.get(user_id, session_id, assistant_message_id)
+    if buffer is not None:
+        return _observer_response(buffer.events())
+
+    row = get_chat_session_store().get_assistant_message(user_id, session_id, assistant_message_id)
+    extra = row.get("extra", {}) if row else {}
+    terminal = extra.get("turnOutcome")
+    if row is None or terminal not in ("completed", "stopped", "failed"):
+        raise HTTPException(status_code=404, detail="没有可续接的轮次")
+
+    async def saved_events() -> AsyncGenerator[ChatEvent, None]:
+        yield snapshot(row["content"], extra, terminal)
+        yield StreamSignal.DONE
+
+    return _observer_response(saved_events())
 
 
 @router.post("/stop")
@@ -214,6 +252,11 @@ async def control_active_chat(
     if request.runtime_mode and request.runtime_mode != session.get("runtime_mode", "agent"):
         raise HTTPException(status_code=409, detail="会话模式已变化，请刷新后重试")
     guard = get_chat_execution_guard()
+    previous_reply = store.get_assistant_message(user_id, session_id, message_id)
+    if guard.active_assistant_id(session_id) == message_id or (
+        previous_reply and "turnOutcome" in previous_reply["extra"]
+    ):
+        raise HTTPException(status_code=409, detail="消息 ID 与对话轮次冲突")
     active = guard.is_active(session_id)
 
     if request.mode == "steer":
@@ -299,9 +342,11 @@ async def get_chat_queue(
         steer_available = bool(
             service is not None and service.can_steer_session(user_id, session_id)
         )
+    reconnectable_id = reconnectable_turns.active_id(user_id, session_id)
     return {
         "active": active,
-        "active_assistant_message_id": get_chat_execution_guard().active_assistant_id(session_id),
+        "active_assistant_message_id": reconnectable_id or get_chat_execution_guard().active_assistant_id(session_id),
+        "active_reconnectable": reconnectable_id is not None,
         "steer_available": steer_available,
         "count": len(items),
         "items": items,

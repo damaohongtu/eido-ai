@@ -71,6 +71,10 @@ async def application_lifespan(_app):
         runtime = init_claude_runtime(skills_dir, Path(settings.WORKSPACE_ROOT))
         cleanup.callback(close_mcp_config_store)
         cleanup.push_async_callback(runtime.shutdown)
+        if not is_gateway:
+            from app.services.chat.reconnect import reconnectable_turns
+
+            cleanup.push_async_callback(reconnectable_turns.shutdown)
         init_skill_management_service(runtime.catalog)
         logger.info("技能目录初始化完成: %d 个系统技能", len(runtime.catalog.scan_skills()))
 

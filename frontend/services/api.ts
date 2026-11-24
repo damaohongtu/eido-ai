@@ -1,6 +1,10 @@
 import { Message, Skill, ExecutionStep, Tool, Agent, Reference, ScheduledTask, ChatSession, Project, ProjectFile, RuntimeMode } from "../types";
 import { BACKEND_URL, INITIAL_CHAT_STATE, LOGIN_URL } from "../constants";
 import { subagentRows } from '../utils/subagents';
+import { readSse } from './sse';
+
+const STREAM_IDLE_TIMEOUT = 45_000;
+const RECONNECT_DELAYS = [0, 400, 1500];
 
 type TurnOutcome = 'completed' | 'failed' | 'stopped' | 'unconfirmed';
 
@@ -910,6 +914,43 @@ export class ApiService {
     model?: string,
     runtimeMode?: RuntimeMode
   ): Promise<TurnOutcome> {
+    const effectiveContext = skillHint
+      ? `[本步骤请聚焦使用技能: ${skillHint}]\n\n${context || ''}`.trim()
+      : (context || undefined);
+    return this.readChatStream(
+      onChunk, sessionId, assistantMessageId, signal, runtimeMode,
+      connectionSignal => this._fetch(`${BACKEND_URL}/api/v1/chat/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          messages: messages.slice(-1).map(m => ({ id: m.id, role: m.role, content: m.content })),
+          context: effectiveContext,
+          session_id: sessionId,
+          assistant_message_id: assistantMessageId,
+          model: model || undefined,
+          runtime_mode: runtimeMode,
+          reconnectable: true,
+        }),
+        signal: connectionSignal,
+      }),
+    );
+  }
+
+  async observeChat(
+    sessionId: string, assistantId: string, onChunk: (update: Partial<Message>) => void,
+    signal: AbortSignal, runtimeMode?: RuntimeMode,
+  ): Promise<TurnOutcome> {
+    return this.readChatStream(onChunk, sessionId, assistantId, signal, runtimeMode);
+  }
+
+  private async readChatStream(
+    onChunk: (update: Partial<Message>) => void,
+    sessionId: string,
+    assistantId: string,
+    signal?: AbortSignal,
+    runtimeMode?: RuntimeMode,
+    start?: (signal: AbortSignal) => Promise<Response>,
+  ): Promise<TurnOutcome> {
     let fullText = "";
     let outcome: TurnOutcome = 'unconfirmed';
     let subagents: NonNullable<Message['subagents']> = [];
@@ -919,12 +960,18 @@ export class ApiService {
     let workflowMermaid: string | undefined;
     let contentFrame: number | undefined;
     let disconnected = false;
-    const publish = () => onChunk({
+    let receivedState = false;
+    let thinkingLog: string[] = [];
+    const publish = () => {
+      receivedState = true;
+      if (fullThinking && fullThinking !== thinkingLog.at(-1)) thinkingLog = [...thinkingLog, fullThinking];
+      onChunk({
       content: fullText, thinking: fullThinking, executionSteps: steps, references: currentReferences,
-      workflowMermaid, subagents, stopped: outcome === 'stopped',
+      workflowMermaid, subagents, thinkingLog, stopped: outcome === 'stopped',
       childStatusUnknown: disconnected || outcome === 'failed' || outcome === 'completed',
-      ...(outcome !== 'unconfirmed' && { streaming: false }),
-    });
+      streaming: outcome === 'unconfirmed' && !disconnected,
+      });
+    };
     const publishContent = () => {
       if (contentFrame !== undefined) return;
       contentFrame = requestAnimationFrame(() => {
@@ -933,150 +980,165 @@ export class ApiService {
       });
     };
 
-    const effectiveContext = skillHint
-      ? `[本步骤请聚焦使用技能: ${skillHint}]\n\n${context || ''}`.trim()
-      : (context || undefined);
-
-    try {
-      const response = await this._fetch(`${BACKEND_URL}/api/v1/chat/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: messages.slice(-1).map(m => ({ id: m.id, role: m.role, content: m.content })),
-          context: effectiveContext,
-          session_id: sessionId,
-          assistant_message_id: assistantMessageId,
-          model: model || undefined,
-          runtime_mode: runtimeMode,
-        }),
-        signal,
-      });
-
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}));
-        outcome = 'failed';
-        fullThinking = `✗ 请求失败: ${body.detail || response.status}`;
-        return outcome;
+    const query = new URLSearchParams({ session_id: sessionId, assistant_message_id: assistantId });
+    const observe = (connectionSignal: AbortSignal) => this._fetch(
+      `${BACKEND_URL}/api/v1/chat/stream?${query.toString()}`,
+      { cache: 'no-store', headers: { Accept: 'text/event-stream' }, signal: connectionSignal },
+    );
+    const apply = (frame: string) => {
+      if (frame.trim() === '[DONE]') return;
+      let data;
+      try {
+        data = JSON.parse(frame);
+      } catch (error) {
+        console.warn('无法解析聊天事件:', error);
+        return;
       }
-
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-
-      if (reader) {
-        // 网络 chunk 不保证落在 SSE 行边界；保留最后一段，避免半条 JSON 被丢弃。
-        let sseBuffer = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (value) sseBuffer += decoder.decode(value, { stream: !done });
-          if (done) {
-            sseBuffer += decoder.decode();
-            // EOF 前即使服务端没有补换行，也把最后一条 data 事件交给解析器。
-            if (sseBuffer.trim()) sseBuffer += '\n';
+      if (!data || typeof data.type !== 'string') return;
+      switch (data.type) {
+        case 'turn_snapshot': {
+          const view = data.data;
+          if (typeof view?.content !== 'string' || !view.extra || typeof view.extra !== 'object') break;
+          fullText = view.content;
+          fullThinking = typeof view.extra.thinking === 'string' ? view.extra.thinking : '';
+          thinkingLog = Array.isArray(view.extra.thinkingLog) ? view.extra.thinkingLog : [];
+          steps = Array.isArray(view.extra.executionSteps) ? view.extra.executionSteps : [];
+          currentReferences = Array.isArray(view.extra.references) ? view.extra.references : [];
+          subagents = subagentRows(view.extra.subagents);
+          workflowMermaid = typeof view.extra.workflowMermaid === 'string' ? view.extra.workflowMermaid : undefined;
+          if (view.terminal === 'completed' || view.terminal === 'stopped' || view.terminal === 'failed') {
+            outcome = view.terminal;
           }
-          const lines = sseBuffer.split(/\r?\n/);
-          sseBuffer = lines.pop() || '';
-
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const dataStr = line.replace('data: ', '').trim();
-              if (dataStr === '[DONE]') continue; // Transport sentinel, not a result.
-
-              try {
-                const data = JSON.parse(dataStr);
-
-                switch (data.type) {
-                  case 'subagent':
-                    subagents = subagentRows([...subagents, data.data]);
-                    publish();
-                    break;
-
-                  case 'turn_stopped':
-                    outcome = 'stopped';
-                    fullThinking = '';
-                    publish();
-                    break;
-
-                  case 'workflow_start':
-                    fullThinking = `正在执行: ${data.skill_name}`;
-                    publish();
-                    break;
-
-                  case 'workflow_graph':
-                    if (data.data?.format === 'mermaid' && data.data?.content) {
-                      workflowMermaid = data.data.content;
-                      publish();
-                    }
-                    break;
-
-                  case 'thinking':
-                    fullThinking = data.content;
-                    publish();
-                    break;
-
-                  case 'steps':
-                    steps = data.data.capabilities.map((cap: any, i: number) => ({
-                      id: `step-${i}`,
-                      label: cap.name,
-                      type: cap.type as 'tool' | 'agent',
-                      status: 'pending' as 'pending',
-                      description: '等待执行...'
-                    }));
-                    publish();
-                    break;
-
-                  case 'step_update': {
-                    const currentStep = data.data.current_step - 1;
-                    if (steps[currentStep]) {
-                      steps[currentStep].status = 'running';
-                      steps[currentStep].description = data.data.thinking || '执行中...';
-                    }
-                    fullThinking = data.data.thinking || fullThinking;
-                    if (data.data.references?.length > 0) {
-                      currentReferences = data.data.references;
-                    }
-                    publish();
-                    for (let i = 0; i < currentStep; i++) {
-                      if (steps[i].status !== 'completed') steps[i].status = 'completed';
-                    }
-                    break;
-                  }
-
-                  case 'content':
-                    fullText += data.content;
-                    publishContent();
-                    break;
-
-                  case 'workflow_complete':
-                    if (outcome !== 'unconfirmed') break;
-                    outcome = 'completed';
-                    steps = steps.map(step => ({ ...step, status: 'completed' }));
-                    if (data.data?.references?.length > 0) {
-                      currentReferences = data.data.references;
-                    }
-                    fullThinking = runtimeMode === 'qa' ? '✓ 回答完成' : '✓ 执行完成';
-                    publish();
-                    break;
-
-                  case 'error':
-                    if (outcome === 'stopped') break;
-                    outcome = 'failed';
-                    fullThinking = `✗ 错误: ${data.message}`;
-                    fullText += `\n\n**错误**: ${data.message}`;
-                    publish();
-                    break;
-                }
-              } catch (e) {
-                console.error("Error parsing SSE data", e);
-              }
-            }
-          }
-          if (done) break;
+          if (outcome === 'failed' && !fullThinking.startsWith('✗')) fullThinking = '✗ 执行结果未能确认';
+          publish();
+          break;
         }
-      }
 
-    } catch (error) {
-      if (!(error instanceof Error && error.name === 'AbortError')) {
-        console.warn('聊天连接中断:', error);
+        case 'subagent':
+          subagents = subagentRows([...subagents, data.data]);
+          publish();
+          break;
+
+        case 'turn_stopped':
+          outcome = 'stopped';
+          fullThinking = '';
+          publish();
+          break;
+
+        case 'workflow_start':
+          fullThinking = `正在执行: ${data.skill_name}`;
+          publish();
+          break;
+
+        case 'workflow_graph':
+          if (data.data?.format === 'mermaid' && data.data?.content) {
+            workflowMermaid = data.data.content;
+            publish();
+          }
+          break;
+
+        case 'thinking':
+          fullThinking = data.content;
+          publish();
+          break;
+
+        case 'steps':
+          steps = data.data.capabilities.map((cap: any, i: number) => ({
+            id: `step-${i}`,
+            label: cap.name,
+            type: cap.type as 'tool' | 'agent',
+            status: 'pending' as 'pending',
+            description: '等待执行...'
+          }));
+          publish();
+          break;
+
+        case 'step_update': {
+          const currentStep = data.data.current_step - 1;
+          if (steps[currentStep]) {
+            steps[currentStep].status = 'running';
+            steps[currentStep].description = data.data.thinking || '执行中...';
+          }
+          fullThinking = data.data.thinking || fullThinking;
+          if (data.data.references?.length > 0) {
+            currentReferences = data.data.references;
+          }
+          publish();
+          for (let i = 0; i < currentStep; i++) {
+            if (steps[i].status !== 'completed') steps[i].status = 'completed';
+          }
+          break;
+        }
+
+        case 'content':
+          fullText += data.content;
+          publishContent();
+          break;
+
+        case 'workflow_complete':
+          if (outcome !== 'unconfirmed') break;
+          outcome = 'completed';
+          steps = steps.map(step => ({ ...step, status: 'completed' }));
+          if (data.data?.references?.length > 0) {
+            currentReferences = data.data.references;
+          }
+          fullThinking = runtimeMode === 'qa' ? '✓ 回答完成' : '✓ 执行完成';
+          publish();
+          break;
+
+        case 'error':
+          if (outcome === 'stopped') break;
+          outcome = 'failed';
+          fullThinking = `✗ 错误: ${data.message}`;
+          fullText += `\n\n**错误**: ${data.message}`;
+          publish();
+          break;
+      }
+    };
+    const connect = async (request: (connectionSignal: AbortSignal) => Promise<Response>, initial: boolean) => {
+      const connection = new AbortController();
+      const abort = () => connection.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+      let timer: number | undefined;
+      const touch = () => {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(abort, STREAM_IDLE_TIMEOUT);
+      };
+      try {
+        touch();
+        const response = await request(connection.signal);
+        if (!response.ok) {
+          if (initial && response.status < 500) {
+            const body = await response.json().catch(() => ({}));
+            outcome = 'failed';
+            fullThinking = `✗ 请求失败: ${body.detail || response.status}`;
+            publish();
+          }
+          return response.status;
+        }
+        for await (const frame of readSse(response.body, touch)) {
+          apply(frame);
+          if (outcome !== 'unconfirmed') break;
+        }
+        return response.status;
+      } catch (error) {
+        if (!connection.signal.aborted) console.warn('聊天连接中断:', error);
+        return 0;
+      } finally {
+        abort();
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
+    };
+    try {
+      if (start) await connect(start, true);
+      for (const delay of RECONNECT_DELAYS) {
+        if (signal?.aborted || outcome !== 'unconfirmed') break;
+        if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
+        if (signal?.aborted) break;
+        const status = await connect(observe, false);
+        if (status === 401 || status === 403) break;
       }
     } finally {
       if (contentFrame !== undefined) cancelAnimationFrame(contentFrame);
@@ -1084,7 +1146,7 @@ export class ApiService {
         disconnected = true;
         fullThinking = '连接已断开，本轮结果未确认';
       }
-      publish();
+      if (receivedState || start) publish();
     }
     return outcome;
   }
@@ -1129,6 +1191,7 @@ export class ApiService {
   async getChatQueue(sessionId: string): Promise<{
     active: boolean;
     active_assistant_message_id?: string | null;
+    active_reconnectable?: boolean;
     steer_available: boolean;
     count: number;
     items: {
@@ -1139,7 +1202,8 @@ export class ApiService {
     }[];
   }> {
     const response = await this._fetch(
-      `${BACKEND_URL}/api/v1/chat/queue/${encodeURIComponent(sessionId)}`
+      `${BACKEND_URL}/api/v1/chat/queue/${encodeURIComponent(sessionId)}`,
+      { cache: 'no-store' },
     );
     if (!response.ok) throw new Error(`获取会话队列失败: ${response.status}`);
     return response.json();

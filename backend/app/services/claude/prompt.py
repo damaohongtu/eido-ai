@@ -141,6 +141,16 @@ def build_agent_env(
         env["EIDO_SESSION_ID"] = session_id
     if project_id:
         env["EIDO_PROJECT_ID"] = project_id
+    # LiteLLM 将这两个请求头映射到 Langfuse 的 Session ID 和 User ID。
+    tracing_headers: dict[str, str] = {}
+    if session_id:
+        tracing_headers["langfuse_session_id"] = session_id
+    if user_id:
+        tracing_headers["langfuse_trace_user_id"] = user_id
+    if tracing_headers:
+        env["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(
+            f"{name}: {value}" for name, value in tracing_headers.items()
+        )
     return env
 
 

@@ -40,7 +40,13 @@ async def relay_provider(path: str, request: Request):
     headers = {
         key: value
         for key, value in request.headers.items()
-        if key.startswith("anthropic-") or key in {"content-type", "accept"}
+        if key.startswith("anthropic-")
+        or key in {
+            "content-type",
+            "accept",
+            "langfuse_session_id",
+            "langfuse_trace_user_id",
+        }
     }
     headers["accept-encoding"] = "identity"
     provider_env = model_spec.provider.apply(settings.claude_agent_env)

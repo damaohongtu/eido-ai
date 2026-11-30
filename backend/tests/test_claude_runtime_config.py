@@ -329,6 +329,29 @@ def test_agent_env_passes_settings_credentials_and_isolates_auto_memory(
     assert env["EIDO_PROJECT_ID"] == "p1"
 
 
+def test_agent_env_injects_langfuse_tracing_headers(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "app.core.user_token.create_user_token", lambda user_id: f"token-for-{user_id}"
+    )
+
+    env = build_agent_env("u1", "s1")
+    assert env["ANTHROPIC_CUSTOM_HEADERS"] == (
+        "langfuse_session_id: s1\nlangfuse_trace_user_id: u1"
+    )
+
+    # 只有 user_id 时仅注入 trace_user_id。
+    env = build_agent_env("u1", None)
+    assert env["ANTHROPIC_CUSTOM_HEADERS"] == "langfuse_trace_user_id: u1"
+
+    # 只有 session_id 时仅注入 session_id。
+    env = build_agent_env(None, "s1")
+    assert env["ANTHROPIC_CUSTOM_HEADERS"] == "langfuse_session_id: s1"
+
+    # 两者都缺失时不设置该变量。
+    env = build_agent_env(None, None)
+    assert "ANTHROPIC_CUSTOM_HEADERS" not in env
+
+
 def test_agent_auth_requires_noninteractive_credential():
     assert auth_error({}) is not None
     assert auth_error({"ANTHROPIC_API_KEY": "key"}) is None

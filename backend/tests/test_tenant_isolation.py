@@ -223,6 +223,52 @@ async def test_provider_relay_uses_selected_model_credentials(credentials, monke
 
 
 @pytest.mark.asyncio
+async def test_provider_relay_forwards_langfuse_tracing_headers(credentials, monkeypatch):
+    from app.gateway import provider, sandbox_manager
+
+    monkeypatch.setattr(settings, "ANTHROPIC_BASE_URL", "https://provider.example/anthropic")
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", SecretStr("master-only"))
+    monkeypatch.setattr(settings, "ANTHROPIC_AUTH_TOKEN", SecretStr(""))
+    manager = MagicMock()
+    monkeypatch.setattr(sandbox_manager, "get_sandbox_manager", lambda: manager)
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"ok":true}'
+
+    async def handler(request):
+        assert request.headers["langfuse_session_id"] == "sess-123"
+        assert request.headers["langfuse_trace_user_id"] == "alice"
+        # 白名单之外的头部（如 cookie 与其他自定义头）仍被剥离。
+        assert "cookie" not in request.headers
+        assert "x-arbitrary" not in request.headers
+        return httpx.Response(200, stream=Stream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(provider, "get_proxy_client", lambda: upstream)
+        app = FastAPI()
+        app.include_router(provider.router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+        ) as client:
+            response = await client.post(
+                "/provider/v1/messages",
+                content=b"{}",
+                headers={
+                    "authorization": "Bearer " + provider_token("alice"),
+                    "langfuse_session_id": "sess-123",
+                    "langfuse_trace_user_id": "alice",
+                    "cookie": "secret=bad",
+                    "x-arbitrary": "should-be-stripped",
+                },
+            )
+
+    assert response.status_code == 200
+    manager.retain.assert_called_once_with("alice")
+    manager.release.assert_called_once_with("alice")
+
+
+@pytest.mark.asyncio
 async def test_scheduled_script_is_forwarded_to_owner_container(monkeypatch):
     from unittest.mock import AsyncMock
 

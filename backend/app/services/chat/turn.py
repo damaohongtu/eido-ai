@@ -74,6 +74,7 @@ class ChatTurn:
     message: Message
     stop: TurnStop
     context: str | None
+    system_instructions: str
     model: str
     runtime_mode: str
     project_id: str | None
@@ -138,6 +139,7 @@ class ChatTurn:
                     self.runtime.stream_events(
                         [self.message],
                         self.context,
+                        system_instructions=self.system_instructions,
                         user_id=self.user_id,
                         session_id=self.session_id,
                         project_context=self.project_context,
@@ -184,6 +186,11 @@ def prepare_chat_turn(
     message = request.messages[-1]
     if message.role != "user" or not message.content.strip():
         raise ChatTurnRejected("input", "最后一条消息必须是非空 user 输入")
+    system_instructions = "\n\n".join(
+        m.content.strip()
+        for m in request.messages
+        if m.role == "system" and m.content.strip()
+    )
     try:
         validate_session_id(request.assistant_message_id)
         if message.id is not None:
@@ -258,6 +265,7 @@ def prepare_chat_turn(
             message=message,
             stop=stop,
             context=request.context,
+            system_instructions=system_instructions,
             model=model,
             runtime_mode=mode,
             project_id=project_id,

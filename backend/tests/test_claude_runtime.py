@@ -250,6 +250,82 @@ def test_qa_profile_is_one_turn_text_only(runtime, monkeypatch):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("mode", ["agent", "qa"])
+def test_system_instructions_land_in_system_prompt(runtime, monkeypatch, mode):
+    import claude_agent_sdk
+
+    service, _ = runtime
+    clients = []
+
+    class Client:
+        def __init__(self, options):
+            self.options = options
+            clients.append(self)
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def query(self, prompt):
+            pass
+
+        async def receive_messages(self):
+            yield SystemMessage(subtype="init", data={"session_id": "native-session"})
+            yield AssistantMessage(content=[TextBlock("ok")], model="sonnet")
+            yield result()
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Client)
+
+    async def exercise():
+        events = [
+            e
+            async for e in service.stream_events(
+                [Message(role="user", content="hi")],
+                user_id="u1",
+                session_id="session1",
+                runtime_mode=mode,
+                system_instructions="先输出时间",
+            )
+        ]
+        assert not any(p["type"] == "error" for p in payloads(events))
+        system_prompt = clients[0].options.system_prompt
+        if mode == "agent":
+            assert "先输出时间" in system_prompt["append"]
+        else:
+            assert "先输出时间" in system_prompt
+        await service.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_prepare_chat_turn_extracts_system_instructions(runtime, monkeypatch):
+    from app.schemas.chat import ChatRequest
+    from app.services.chat.execution_guard import get_chat_execution_guard
+    from app.services.chat.turn import prepare_chat_turn
+    from app.services.claude import runtime as runtime_module
+
+    service, _ = runtime
+    monkeypatch.setattr(runtime_module, "get_claude_runtime", lambda: service)
+    turn = prepare_chat_turn(
+        "u1",
+        ChatRequest(
+            session_id="session1",
+            assistant_message_id="reply",
+            messages=[
+                Message(role="system", content="先输出时间"),
+                Message(role="system", content="再输出目录"),
+                Message(role="user", content="开始"),
+            ],
+        ),
+    )
+    try:
+        assert turn.system_instructions == "先输出时间\n\n再输出目录"
+    finally:
+        get_chat_execution_guard().release("session1")
+
+
 def test_rate_limit_resumes_without_replaying_the_original_task(runtime, monkeypatch):
     import claude_agent_sdk
     from claude_agent_sdk.types import RateLimitEvent, RateLimitInfo

@@ -126,6 +126,7 @@ class ClaudeRuntime:
         session_id: Optional[str] = None,
         project_context: Optional[ProjectContext] = None,
         project_id: Optional[str] = None,
+        system_instructions: str = "",
         model: Optional[str] = None,
         runtime_mode: str = "agent",
         stop: TurnStop | None = None,
@@ -280,6 +281,7 @@ class ClaudeRuntime:
             prepare_recovery_context(cwd, user_id, session_id, [])
             return {}
 
+        system_block = f"\n\n## 系统指令\n{system_instructions}" if system_instructions else ""
         options = ClaudeAgentOptions(
             model=provider_model,
             effort=profile.effort(settings.CLAUDE_EFFORT),
@@ -288,10 +290,10 @@ class ClaudeRuntime:
                 {
                     "type": "preset",
                     "preset": "claude_code",
-                    "append": context_instructions(cwd),
+                    "append": context_instructions(cwd) + system_block,
                 }
                 if profile.mode == "agent"
-                else QA_SYSTEM_PROMPT
+                else (QA_SYSTEM_PROMPT + system_block)
             ),
             hooks=(
                 {"PreCompact": [HookMatcher(hooks=[before_compact])]}

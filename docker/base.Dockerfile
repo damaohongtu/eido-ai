@@ -7,12 +7,16 @@ RUN sed -i "s|http://deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/
 
 RUN apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-        curl \
         ca-certificates \
+        curl \
         fonts-dejavu-core \
         fonts-noto-cjk \
+        git \
         libmagic1 \
         poppler-utils \
+        telnet \
+        tini \
+        vim \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -13,9 +13,7 @@
 ARG BASE_IMAGE=eido-base
 FROM ${BASE_IMAGE}
 
-RUN apt-get -o Acquire::Retries=5 update \
-    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends git telnet vim tini \
-    && rm -rf /var/lib/apt/lists/*
+# git / telnet / vim / tini 由基础镜像（base.Dockerfile）统一提供
 
 COPY backend/ .
 

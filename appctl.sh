@@ -24,15 +24,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 ROOT="$(pwd)"
 
 # ==================== 迁移到新服务器时，只需要改这一行 ====================
-HOST_IP="${HOST_IP:-192.168.43.243}"
+HOST_IP="${HOST_IP:-127.0.0.1}"
 # ========================================================================
 
 GATEWAY_PORT="${GATEWAY_PORT:-60088}"
 CAS_PORT="${CAS_PORT:-60086}"
 
 # ============ 本地已有镜像（重新构建镜像后只改这里的 tag）============
-GATEWAY_IMAGE="${EIDO_GATEWAY_IMAGE:-damaohongtu/eido-gateway:beta-20261201}"
-USER_IMAGE="${EIDO_USER_IMAGE:-damaohongtu/eido-user:beta-20261201}"
+GATEWAY_IMAGE="${EIDO_GATEWAY_IMAGE:-damaohongtu/eido-gateway:beta-20261202}"
+USER_IMAGE="${EIDO_USER_IMAGE:-damaohongtu/eido-user:beta-20261202}"
 CAS_IMAGE="${CAS_IMAGE:-apereo/cas:6.6.10}"
 # 独立 compose 项目名，避免与同名目录下的其它 compose 项目（如 Dify）互相影响
 PROJECT_NAME="${PROJECT_NAME:-eido}"

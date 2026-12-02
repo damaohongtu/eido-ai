@@ -32,7 +32,7 @@ async def relay_provider(path: str, request: Request):
     if (request.method, api_path) not in _ALLOWED:
         raise HTTPException(404, "Unsupported provider endpoint")
     authorization = request.headers.get("authorization", "")
-    token = authorization.removeprefix("Bearer ") or request.headers.get("x-api-key", "")
+    token = authorization.removeprefix("Bearer ") or request.headers.get("x-eido-api-key", "")
     try:
         user_id = verify_provider_token(token)
     except ValueError as exc:
@@ -51,10 +51,10 @@ async def relay_provider(path: str, request: Request):
     headers["accept-encoding"] = "identity"
     provider_env = model_spec.provider.apply(settings.claude_agent_env)
     if provider_env.get("ANTHROPIC_API_KEY"):
-        headers["x-api-key"] = provider_env["ANTHROPIC_API_KEY"]
+        headers["x-eido-api-key"] = provider_env["ANTHROPIC_API_KEY"]
     if provider_env.get("ANTHROPIC_AUTH_TOKEN"):
         headers["authorization"] = f"Bearer {provider_env['ANTHROPIC_AUTH_TOKEN']}"
-    if "x-api-key" not in headers and "authorization" not in headers:
+    if "x-eido-api-key" not in headers and "authorization" not in headers:
         raise HTTPException(503, "Provider credentials are not configured")
     base = provider_env.get("ANTHROPIC_BASE_URL", "").rstrip("/") or "https://api.anthropic.com"
     # The caller can select only the fixed API paths above, never an upstream host.

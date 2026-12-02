@@ -261,7 +261,7 @@ The `gateway` / `user` images serve both the Docker sandbox and Kubernetes deplo
 
 ### Calling Eido with an API key
 
-With CAS, GitHub or OIDC login enabled and a deployment-specific `SESSION_SECRET_KEY` configured, open **API Key** from the Web account menu. The browser session can also retrieve it from `GET /api/v1/auth/api-key`. External requests carry the key in the `X-API-Key` header and run under its owner's account. Keys survive logout and service restarts. Rotating `SESSION_SECRET_KEY` invalidates existing keys. See the [session and streaming chat example](README.md#通过-api-key-调用-eido).
+With CAS, GitHub or OIDC login enabled and a deployment-specific `SESSION_SECRET_KEY` configured, open **API Key** from the Web account menu. The browser session can also retrieve it from `GET /api/v1/auth/api-key`. External requests carry the key in the `X-EIDO-API-Key` header and run under its owner's account. Keys survive logout and service restarts. Rotating `SESSION_SECRET_KEY` invalidates existing keys. See the [session and streaming chat example](README.md#通过-api-key-调用-eido).
 
 ## Kubernetes Deployment (Multi-User Sandbox · DaoCloud DCE 5.0)
 

@@ -15,7 +15,11 @@ variable "PYTHON_IMAGE" {
 }
 
 variable "DEBIAN_MIRROR" {
-  default = "https://mirrors.aliyun.com"
+  default = "https://mirrors.tuna.tsinghua.edu.cn"
+}
+
+variable "PYPI_MIRROR" {
+  default = "https://pypi.tuna.tsinghua.edu.cn/simple"
 }
 
 group "default" {
@@ -28,6 +32,7 @@ target "base" {
   args = {
     PYTHON_IMAGE  = PYTHON_IMAGE
     DEBIAN_MIRROR = DEBIAN_MIRROR
+    PYPI_MIRROR   = PYPI_MIRROR
   }
   tags = ["${IMAGE_REPOSITORY}/eido-base:${BASE_TAG}"]
 }

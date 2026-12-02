@@ -10,7 +10,7 @@
 # tini 作为 PID 1：docker 模式下等价 --init；K8s 无 --init 等价物，
 # Claude CLI 子进程退出后的僵尸进程必须由 init 进程回收
 
-ARG BASE_IMAGE=eido-base
+ARG BASE_IMAGE=damaohongtu/eido-base:beta-20261201
 FROM ${BASE_IMAGE}
 
 # git / telnet / vim / tini 由基础镜像（base.Dockerfile）统一提供

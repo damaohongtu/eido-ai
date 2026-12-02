@@ -126,7 +126,7 @@ def provider(root: Path, mode: str) -> web.Application:
     partial_request = asyncio.Event()
 
     async def messages(request: web.Request) -> web.Response:
-        if request.headers.get("x-api-key") != "loopback-only":
+        if request.headers.get("x-eido-api-key") != "loopback-only":
             raise web.HTTPUnauthorized()
         body = await request.json()
         child = "probe-child-system" in json.dumps(body.get("system"))

@@ -83,7 +83,7 @@ ID 允许 1–64 位字母、数字、下划线、连字符；其他用户占用
 
 ```bash
 curl -iN 'http://localhost:19080/ai-eido/api/v1/chat/completions' \
-  -H "X-API-Key: $EIDO_API_KEY" \
+  -H "X-EIDO-API-Key: $EIDO_API_KEY" \
   -H 'Accept: text/event-stream' \
   --json '{"session_id":"external-chat-001","messages":[{"role":"user","content":"你好"}]}'
 ```

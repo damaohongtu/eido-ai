@@ -3,7 +3,7 @@ Dependency helpers to resolve current user from:
 
 1. Trusted gateway headers (only when EIDO_TRUST_GATEWAY=1)：
    X-Eido-User-Id + X-Eido-Gateway-Secret，由 gateway 注入到 user 沙箱容器。
-2. 用户 API Key（X-API-Key），由网关或单机后端验证。
+2. 用户 API Key（X-EIDO-API-Key），由网关或单机后端验证。
 3. Session cookie（CAS、OAuth 或 OIDC 登录后建立）。
 4. 自签短期 Token（X-Eido-User-Token），任务子进程使用。
 """

@@ -262,15 +262,15 @@ docker buildx bake -f docker/docker-bake.hcl --load default app
 
 启用 CAS、GitHub 或 OIDC 登录，并配置部署专用的随机 `SESSION_SECRET_KEY`。登录后，在 Web 端左下角头像菜单选择 **API Key**。也可以携带登录 Cookie 调用 `GET /api/v1/auth/api-key` 获取。密钥按用户生成，在同一部署中跨登出、重新登录和服务重启保持一致。更换 `SESSION_SECRET_KEY` 会使现有密钥失效。
 
-外部服务使用 `X-API-Key` 请求头，后端按密钥所属用户处理请求。以下示例先创建会话，再通过 SSE 接收回复。将 `EIDO_URL` 设为实际服务地址（包括部署时的路径前缀，例如 `https://eido.example.com/ai-eido`），并从服务的密钥配置读取 `EIDO_API_KEY`。
+外部服务使用 `X-EIDO-API-Key` 请求头，后端按密钥所属用户处理请求。以下示例先创建会话，再通过 SSE 接收回复。将 `EIDO_URL` 设为实际服务地址（包括部署时的路径前缀，例如 `https://eido.example.com/ai-eido`），并从服务的密钥配置读取 `EIDO_API_KEY`。
 
 ```bash
 session_id=$(curl -fsS -X POST "$EIDO_URL/api/v1/sessions/" \
-  -H "X-API-Key: $EIDO_API_KEY" -H 'Content-Type: application/json' \
+  -H "X-EIDO-API-Key: $EIDO_API_KEY" -H 'Content-Type: application/json' \
   -d '{}' | jq -er '.id')
 
 curl -fsSN "$EIDO_URL/api/v1/chat/chat" \
-  -H "X-API-Key: $EIDO_API_KEY" \
+  -H "X-EIDO-API-Key: $EIDO_API_KEY" \
   -H 'Accept: text/event-stream' \
   --json "$(jq -nc --arg sid "$session_id" --arg mid "$(uuidgen)" \
     '{session_id:$sid, assistant_message_id:$mid, messages:[{role:"user",content:"你好"}]}')"

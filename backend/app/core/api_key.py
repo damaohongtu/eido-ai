@@ -6,7 +6,7 @@ from itsdangerous import BadData, URLSafeSerializer
 
 from app.core.config import settings
 
-API_KEY_HEADER = "X-API-Key"
+API_KEY_HEADER = "X-EIDO-API-Key"
 _PREFIX = "eido_v1_"
 
 

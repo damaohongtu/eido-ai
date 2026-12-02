@@ -40,7 +40,7 @@ services:
       - EIDO_SANDBOX_MODE=local
       # 会话、项目元数据与工作区统一落到持久卷 /data；避免重建单容器后丢失。
       - EIDO_DATA_ROOT=/data
-      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL}
+      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - ANTHROPIC_AUTH_TOKEN=${ANTHROPIC_AUTH_TOKEN:-}
       - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-}
@@ -92,6 +92,7 @@ services:
   # ============================== 沙箱多用户网关 ============================== #
   eido-gateway:
     image: ${EIDO_GATEWAY_IMAGE:-damaohongtu/eido-gateway:latest}
+    pull_policy: never
     container_name: eido-gateway
     profiles:
       - sandbox
@@ -125,7 +126,7 @@ services:
       # 宿主机 .claude 绝对路径（run.sh 已将 ~ 展开为 $HOME），sandbox_manager 需宿主侧路径做 bind-mount
       - CLAUDE_DIR=${CLAUDE_DIR:-~/.claude}
       # 主模型凭据仅保留在 gateway；user 容器使用独立凭据访问 provider relay
-      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL}
+      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - ANTHROPIC_AUTH_TOKEN=${ANTHROPIC_AUTH_TOKEN:-}
       - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-}
@@ -182,7 +183,8 @@ services:
 
   # ============================== 可选：CAS 单点登录 ============================== #
   cas:
-    image: apereo/cas:6.6.10
+    image: ${CAS_IMAGE:-apereo/cas:6.6.10}
+    pull_policy: never
     container_name: cas-server
     restart: unless-stopped
     profiles:
@@ -199,6 +201,9 @@ services:
     volumes:
       - ./cas/config:/etc/cas/config
       - ./cas/services:/etc/cas/services
+    networks:
+      # 与 gateway 同网，gateway 可用 http://cas-server:8080/cas/ 校验 ticket
+      - eido-net
 
 networks:
   eido-net:

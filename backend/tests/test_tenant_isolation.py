@@ -137,7 +137,7 @@ async def test_provider_relay_hides_master_and_forwards_reset(credentials, monke
 
     async def handler(request):
         assert str(request.url) == "https://provider.example/anthropic/v1/messages?beta=true"
-        assert request.headers["x-api-key"] == "master-only"
+        assert request.headers["x-eido-api-key"] == "master-only"
         assert "authorization" not in request.headers
         assert "cookie" not in request.headers
         assert await request.aread() == b"{}"
@@ -201,7 +201,7 @@ async def test_provider_relay_uses_selected_model_credentials(credentials, monke
     async def handler(request):
         assert str(request.url) == "https://deepseek.example/anthropic/v1/messages"
         assert request.headers["authorization"] == "Bearer deepseek-secret"
-        assert "x-api-key" not in request.headers
+        assert "x-eido-api-key" not in request.headers
         return httpx.Response(200, stream=Stream())
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
@@ -336,7 +336,7 @@ async def test_public_api_key_routes_chat_to_owner_without_forwarding_key(
         assert str(request.url) == f"http://alice-runtime{path}"
         assert request.headers["x-eido-user-id"] == "alice"
         assert request.headers["x-eido-gateway-secret"] == gateway_secret("alice")
-        assert "x-api-key" not in request.headers
+        assert "x-eido-api-key" not in request.headers
         assert await request.aread() == b"{}"
         return httpx.Response(
             200,
@@ -353,7 +353,7 @@ async def test_public_api_key_routes_chat_to_owner_without_forwarding_key(
         ) as client:
             response = await client.post(
                 path,
-                headers={"X-API-Key": key, "X-Eido-User-Id": "bob"},
+                headers={"X-EIDO-API-Key": key, "X-Eido-User-Id": "bob"},
                 json={},
             )
 

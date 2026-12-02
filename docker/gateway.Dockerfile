@@ -6,7 +6,7 @@
 # - 仍然内置 nginx 用于静态前端 + /api 反代到本机 8000（gateway 进程）
 # - 需要访问 docker daemon：运行时挂载 /var/run/docker.sock
 
-ARG BASE_IMAGE=eido-base
+ARG BASE_IMAGE=damaohongtu/eido-base:beta-20261201
 FROM ${BASE_IMAGE}
 
 RUN apt-get -o Acquire::Retries=5 update \

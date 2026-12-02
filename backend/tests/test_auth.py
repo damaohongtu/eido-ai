@@ -126,13 +126,13 @@ def test_api_key_is_stable_and_authenticates_without_cookie(client, monkeypatch,
         store.create_session("another-user")
         monkeypatch.setattr(sessions, "get_chat_session_store", lambda: store)
         client.app.include_router(sessions.router, prefix="/api/v1/sessions")
-        headers = {"X-API-Key": key}
+        headers = {"X-EIDO-API-Key": key}
         assert client.get(path, headers=headers).status_code == 401
         response = client.get("/api/v1/sessions/", headers=headers)
         assert response.status_code == 200
         assert [session["id"] for session in response.json()] == [own_session["id"]]
         assert (
-            client.get("/api/v1/sessions/", headers={"X-API-Key": key + "invalid"}).status_code
+            client.get("/api/v1/sessions/", headers={"X-EIDO-API-Key": key + "invalid"}).status_code
             == 401
         )
         monkeypatch.setattr(settings, "SESSION_SECRET_KEY", "rotated-test-api-signing-secret")
@@ -239,7 +239,7 @@ def test_single_tenant_allowlist_covers_login_and_api_keys(client, github, monke
     assert client.get("/api/v1/auth/me").status_code == 401
     assert (
         client.get(
-            "/protected", headers={"X-API-Key": issue_api_key("oauth_github_43")}
+            "/protected", headers={"X-EIDO-API-Key": issue_api_key("oauth_github_43")}
         ).status_code
         == 403
     )
@@ -248,7 +248,7 @@ def test_single_tenant_allowlist_covers_login_and_api_keys(client, github, monke
     github["authorization"] = _begin_oauth(client, "github")
     assert _finish_oauth(client, "github", github["authorization"]["state"]).status_code == 307
     key = client.get("/api/v1/auth/api-key").json()["api_key"]
-    assert client.get("/protected", headers={"X-API-Key": key}).json() == {
+    assert client.get("/protected", headers={"X-EIDO-API-Key": key}).json() == {
         "user_id": "oauth_github_42"
     }
     monkeypatch.setattr(settings, "AUTH_ALLOWED_USER_IDS", "oauth_github_99")

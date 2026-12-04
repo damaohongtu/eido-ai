@@ -1,5 +1,5 @@
 version: 1
-default: glm
+default: deepseek-v4-flash
 # provider 既支持直接值（base_url/api_key/auth_token），也支持对应的 *_env 环境变量名。
 # api_key 与 auth_token 二选一；未配置的字段回退到全局 ANTHROPIC_* 设置。
 models:
@@ -21,3 +21,13 @@ models:
       api_key_env: DEEPSEEK_API_KEY
       auth_token_env: DEEPSEEK_AUTH_TOKEN
       small_fast_model_env: DEEPSEEK_SMALL_FAST_MODEL
+  # 走本机 LiteLLM 代理的模型：地址直接写在模型里，虚拟密钥从环境变量读取，
+  # 密钥只落在未入库的 docker/.env，不写进本文件。
+  - id: deepseek-v4-flash
+    label: DeepSeek V4 Flash
+    model: deepseek-v4-flash
+    description: 经 LiteLLM 网关提供的 DeepSeek V4 Flash
+    provider:
+      base_url: http://host.docker.internal:4000
+      auth_token_env: LITELLM_VIRTUAL_KEY
+      small_fast_model: deepseek-v4-flash

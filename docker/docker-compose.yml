@@ -106,6 +106,9 @@ services:
     dns:
       - ${EIDO_DNS_1:-223.5.5.5}
       - ${EIDO_DNS_2:-114.114.114.114}
+    # 宿主机上的 LiteLLM 监听 0.0.0.0:4000，容器内经该别名访问
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - EIDO_SANDBOX_MODE=docker
       - EIDO_USER_IMAGE=${EIDO_USER_IMAGE:-damaohongtu/eido-user:latest}
@@ -139,6 +142,8 @@ services:
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - DEEPSEEK_AUTH_TOKEN=${DEEPSEEK_AUTH_TOKEN:-}
       - DEEPSEEK_SMALL_FAST_MODEL=${DEEPSEEK_SMALL_FAST_MODEL:-}
+      # 本机 LiteLLM 代理（observability 栈）：deepseek-v4-flash 的虚拟密钥
+      - LITELLM_VIRTUAL_KEY=${LITELLM_VIRTUAL_KEY:-}
       - CLAUDE_EFFORT=${CLAUDE_EFFORT:-}
       - CLAUDE_COMPACT_PERCENT=${CLAUDE_COMPACT_PERCENT:-80}
       - CLAUDE_SIMPLE_SYSTEM_PROMPT=${CLAUDE_SIMPLE_SYSTEM_PROMPT:-true}
@@ -167,6 +172,9 @@ services:
     volumes:
       # 控制 docker daemon 才能 docker run user 容器
       - /var/run/docker.sock:/var/run/docker.sock
+      # 模型目录挂载进容器：改 backend/config/models.yaml 即生效，无需重启。
+      # 挂目录而不是单文件：编辑器保存时会替换 inode，单文件 bind mount 会一直看到旧内容。
+      - ../backend/config:/app/config:ro
       # 技能库挂载到 gateway（需要读写，gateway 负责技能上传/管理）
       # user 容器由 sandbox_manager 单独以 read_only bind-mount 挂载，与这里无关
       - ${CLAUDE_DIR:-~/.claude}:/workspace/.claude

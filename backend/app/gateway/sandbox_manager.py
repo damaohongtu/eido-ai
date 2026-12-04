@@ -290,9 +290,12 @@ class SandboxManager:
             if network.attrs.get("Labels", {}).get("io.eido.user_id") != user_id:
                 raise RuntimeError("拒绝复用归属不匹配的 Docker network")
         except NotFound:
+            # 配置了出网白名单时，user 网络设为 internal：容器无法直连外网，
+            # 只能访问同网络内的 eido-gateway（模型 relay + egress 代理）。
             network = self._docker.networks.create(
                 name,
                 driver="bridge",
+                internal=settings.egress_enabled,
                 labels={
                     "io.eido.role": "user-network",
                     "io.eido.user_id": user_id,
@@ -356,6 +359,16 @@ class SandboxManager:
         env["CLAUDE_DEFAULT_RUNTIME_MODE"] = settings.CLAUDE_DEFAULT_RUNTIME_MODE
         if settings.CLAUDE_EFFORT:
             env["CLAUDE_EFFORT"] = settings.CLAUDE_EFFORT
+
+        if settings.egress_enabled:
+            from urllib.parse import urlsplit
+
+            gateway_host = urlsplit(settings.EIDO_GATEWAY_INTERNAL_URL).hostname or "eido-gateway"
+            proxy = f"http://{gateway_host}:{settings.EIDO_USER_EGRESS_PORT}"
+            env["http_proxy"] = proxy
+            env["https_proxy"] = proxy
+            # 模型 relay 走 eido-gateway 直连，不进 egress 代理；localhost 同样直连。
+            env["no_proxy"] = f"{gateway_host},127.0.0.1,localhost"
         return env
 
     def _ensure_running_locked(self, user_id: str) -> SandboxHandle:

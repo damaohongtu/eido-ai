@@ -88,6 +88,13 @@ async def application_lifespan(_app):
             cleanup.push_async_callback(manager.stop_idle_gc)
             await manager.start_idle_gc()
 
+            if settings.egress_enabled:
+                from app.gateway.egress import EgressProxy
+
+                egress = EgressProxy()
+                await egress.start()
+                cleanup.push_async_callback(egress.stop)
+
         if not is_sandbox:
             try:
                 store = init_scheduled_task_store()

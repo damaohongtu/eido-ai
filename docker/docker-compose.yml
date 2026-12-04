@@ -123,6 +123,9 @@ services:
       - EIDO_SANDBOX_HEALTH_TTL=${EIDO_SANDBOX_HEALTH_TTL:-15}
       - EIDO_GATEWAY_SECRET=${EIDO_GATEWAY_SECRET:?gateway secret 必填}
       - EIDO_USER_INTERNAL_PORT=8000
+      # user 容器出网白名单（逗号分隔 host:port），仅放行命中项，其余经 egress 代理拒绝
+      - EIDO_USER_EGRESS_ALLOWLIST=${EIDO_USER_EGRESS_ALLOWLIST:-}
+      - EIDO_USER_EGRESS_PORT=${EIDO_USER_EGRESS_PORT:-8888}
       # 受信网关头开关：仅 user 容器需要，gateway 必须为 0
       # 否则 gateway 误入 user-runtime 分支，丢失 auth 等路由
       - EIDO_TRUST_GATEWAY=0

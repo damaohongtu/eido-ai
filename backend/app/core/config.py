@@ -12,6 +12,34 @@ from pydantic_settings import BaseSettings
 _WORKSPACE_ROOT = Path(__file__).parents[3]
 
 
+def parse_egress_allowlist(raw: str) -> frozenset[tuple[str, int]]:
+    """解析 ``"host:port[,host:port...]"`` 为 ``(host, port)`` 集合。
+
+    host 与 port 均精确匹配：开发环境填 ``10.0.0.5:8080``，生产填
+    ``api.example.com:443``。非法条目（缺端口、端口非整数或越界）抛
+    ValueError，遵循「边界处快速失败」原则。
+    """
+    entries: set[tuple[str, int]] = set()
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        host, sep, port_str = item.rpartition(":")
+        if not sep:
+            raise ValueError(f"egress 白名单条目缺少端口: {item!r}")
+        host = host.strip().lower()
+        if not host:
+            raise ValueError(f"egress 白名单 host 为空: {item!r}")
+        try:
+            port = int(port_str)
+        except ValueError as exc:
+            raise ValueError(f"egress 白名单端口非法: {item!r}") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError(f"egress 白名单端口越界: {item!r}")
+        entries.add((host, port))
+    return frozenset(entries)
+
+
 class Settings(BaseSettings):
     """Application settings with validation."""
 
@@ -111,6 +139,10 @@ class Settings(BaseSettings):
     EIDO_USER_ID: str = ""
     # gateway 内部访问 user 容器使用的端口（容器内监听 8000）
     EIDO_USER_INTERNAL_PORT: int = 8000
+    # user 容器出网白名单（逗号分隔 "host:port"）；仅放行命中项，其余经 egress 代理拒绝
+    EIDO_USER_EGRESS_ALLOWLIST: str = ""
+    # gateway 内 egress 正向代理监听端口（仅 gateway 角色使用）
+    EIDO_USER_EGRESS_PORT: int = Field(default=8888, ge=1, le=65535)
 
     # 管理员白名单（逗号分隔 user_id），命中者上传/修改的技能写入 system 区
     EIDO_ADMIN_USERS: str = "admin"
@@ -205,6 +237,16 @@ class Settings(BaseSettings):
     def admin_user_set(self) -> set[str]:
         """admin 白名单（逗号分隔）的集合形式。"""
         return {u.strip() for u in (self.EIDO_ADMIN_USERS or "").split(",") if u.strip()}
+
+    @property
+    def egress_allowlist(self) -> frozenset[tuple[str, int]]:
+        """user 容器出网白名单的 ``(host, port)`` 集合形式。"""
+        return parse_egress_allowlist(self.EIDO_USER_EGRESS_ALLOWLIST)
+
+    @property
+    def egress_enabled(self) -> bool:
+        """白名单非空时才启用出网限制；留空维持旧行为（不限制出网）。"""
+        return bool(self.EIDO_USER_EGRESS_ALLOWLIST.strip())
 
     @property
     def sandbox_orchestrator_mode(self) -> str:

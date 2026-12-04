@@ -194,3 +194,9 @@ Sandbox 模式需要同时发布支持 Project 的 gateway image 和 user image�
 数据库升级是 additive：新增表和 nullable 列，不移动 Session Workspace。应用回滚时保留升级后的
 数据库和 `/data/projects`，不要尝试反向删除表或列。完整方案见
 [`../docs/project-design.md`](../docs/project-design.md)。
+
+---
+
+## 相关文档
+
+- Provider 接入与沙盒出网白名单：[`../docs/provider-deploy.md`](../docs/provider-deploy.md)

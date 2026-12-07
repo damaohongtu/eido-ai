@@ -137,12 +137,14 @@ const Sidebar: React.FC<SidebarProps> = ({
   const [apiKey, setApiKey] = useState('');
   const [apiKeyStatus, setApiKeyStatus] = useState('');
   const [apiKeyLoading, setApiKeyLoading] = useState(false);
+  const [exampleStatus, setExampleStatus] = useState('');
   const apiKeyDialog = useRef<HTMLDialogElement>(null);
 
   async function showApiKey() {
     setUserMenuOpen(false);
     setApiKey('');
     setApiKeyStatus('');
+    setExampleStatus('');
     setApiKeyLoading(true);
     apiKeyDialog.current?.showModal();
     try {
@@ -179,6 +181,27 @@ const Sidebar: React.FC<SidebarProps> = ({
       input.select();
     }
     setApiKeyStatus(ok ? '已复制' : '已选中，请按 Ctrl+C（Mac 为 ⌘+C）复制');
+  }
+
+  // 弹窗中的 curl 示例：<EIDO_HOST> 由用户替换为实际部署地址（含端口），
+  // 重点是接口协议本身：X-EIDO-API-Key 鉴权、system/user 消息、SSE 流式响应。
+  const chatCurlExample = apiKey
+    ? [
+        `curl -N -X POST 'http://<EIDO_HOST>/ai-eido/api/v1/chat/completions' \\`,
+        `  -H 'Content-Type: application/json' \\`,
+        `  -H 'X-EIDO-API-Key: ${apiKey}' \\`,
+        `  -d '{`,
+        `    "messages": [`,
+        `      {"role": "system", "content": "你是一个简洁的助手。"},`,
+        `      {"role": "user", "content": "你好，介绍一下你自己。"}`,
+        `    ]`,
+        `  }'`,
+      ].join('\n')
+    : '';
+
+  async function copyChatExample() {
+    const ok = await copyText(chatCurlExample);
+    setExampleStatus(ok ? '示例已复制' : '复制失败，请手动选择示例文本');
   }
   const [collapsePreferences, setCollapsePreferences] = useState<SidebarCollapsePreferences>(loadCollapsePreferences);
   const userMenuRef = useRef<HTMLDivElement>(null);
@@ -523,8 +546,8 @@ const Sidebar: React.FC<SidebarProps> = ({
       <dialog
         ref={apiKeyDialog}
         aria-labelledby="api-key-title"
-        className="m-auto w-[calc(100%-2rem)] max-w-md rounded-xl border border-gray-200 bg-white p-5 shadow-lg backdrop:bg-black/30"
-        onClose={() => setApiKey('')}
+        className="m-auto w-[calc(100%-2rem)] max-w-lg rounded-xl border border-gray-200 bg-white p-5 shadow-lg backdrop:bg-black/30"
+        onClose={() => { setApiKey(''); setExampleStatus(''); }}
       >
         <h2 id="api-key-title" className="text-base font-semibold text-gray-900">API Key</h2>
         {apiKey && (
@@ -539,6 +562,26 @@ const Sidebar: React.FC<SidebarProps> = ({
         <p role="status" className="mt-2 text-sm text-gray-600">
           {apiKeyLoading ? '正在获取 API Key…' : apiKeyStatus}
         </p>
+        {apiKey && (
+          <div className="mt-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-500">Chat 调用示例</h3>
+              <button
+                type="button"
+                onClick={copyChatExample}
+                className="text-xs text-gray-500 hover:text-gray-900"
+              >
+                复制示例
+              </button>
+            </div>
+            <pre className="mt-2 max-h-64 overflow-auto rounded-lg bg-gray-900 p-3 text-[11px] leading-5 text-gray-100">
+              <code>{chatCurlExample}</code>
+            </pre>
+            <p role="status" className="mt-1 text-xs text-gray-500">
+              {exampleStatus || '将 <EIDO_HOST> 换成部署地址（含端口）；响应为 text/event-stream（SSE）；messages 支持 system / user，最后一条须为 user；model 省略时用服务端默认模型。'}
+            </p>
+          </div>
+        )}
         <div className="mt-4 flex justify-end gap-2">
           <form method="dialog">
             <button className="rounded px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100">

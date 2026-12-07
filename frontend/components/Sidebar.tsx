@@ -160,8 +160,25 @@ const Sidebar: React.FC<SidebarProps> = ({
       setApiKeyStatus('请选择密钥并手动复制');
       return;
     }
-    const ok = await copyText(apiKey);
-    setApiKeyStatus(ok ? '已复制' : '复制失败，请选择密钥并手动复制');
+    // 弹窗里的可见输入框是最可靠的目标：showModal() 下弹窗内不处于 inert 状态，
+    // 且选中状态对用户可见，即使浏览器拒绝脚本复制也能直接按 Ctrl+C。
+    const input = apiKeyDialog.current?.querySelector<HTMLInputElement>('input[aria-label="API Key"]') ?? null;
+    let ok = false;
+    if (input) {
+      input.focus();
+      input.select();
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) ok = await copyText(apiKey);
+    if (!ok && input) {
+      input.focus();
+      input.select();
+    }
+    setApiKeyStatus(ok ? '已复制' : '已选中，请按 Ctrl+C（Mac 为 ⌘+C）复制');
   }
   const [collapsePreferences, setCollapsePreferences] = useState<SidebarCollapsePreferences>(loadCollapsePreferences);
   const userMenuRef = useRef<HTMLDivElement>(null);

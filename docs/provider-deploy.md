@@ -174,6 +174,28 @@ EIDO_USER_EGRESS_ALLOWLIST=baidu.com:443,www.baidu.com:443,8.134.83.141:33333
 - 留空表示不限出网（旧行为）；生产环境建议显式配置。
 - 模型 relay、`localhost` 已通过 `no_proxy` 直连，不需要也不应加入白名单。
 
+### 固定容器子网（可选，推荐）
+
+Docker 默认地址池是全局共享的：每个活跃用户都会创建一个 bridge 网络，长期运行
+可能耗尽默认池，或选中与 VPC / VPN 重叠的网段。可显式划分 eido 的网段：
+
+```bash
+# 每个 user 网络从池中切分 /24（compose 默认已是 10.212.0.0/16；
+# 显式设为空可回退到 Docker 默认地址池）
+EIDO_USER_NET_SUBNET_POOL=10.212.0.0/16
+EIDO_USER_NET_SUBNET_SIZE=24
+# gateway 网络（compose 中的 eido-net）子网（默认 10.211.0.0/24）
+EIDO_GATEWAY_NET_SUBNET=10.211.0.0/24
+```
+
+注意：
+
+- 子网池不能与 VPC、VPN 或现有 Docker 网络重叠；gateway 网络与用户池应分开。
+- 该配置只在 docker 编排后端生效；k8s 模式下被忽略（Pod 网络由 CNI 管理）。
+- 子网只在创建网络时写入：已有的 `eido-net` 和 `eido-net-user-*` 必须删除重建
+  才会迁移到新网段（用户数据卷保留）。
+- 池耗尽时 gateway 日志会给出明确错误，不会静默退回默认池。
+
 ### 启用/修改白名单后的重建
 
 白名单在 gateway 启动时读取，且已经存在的 user 容器/网络不会自动套用新策略：
@@ -194,6 +216,9 @@ docker compose --env-file docker/.env -p eido -f docker/docker-compose.yml \
 gateway 启动后会按注册表懒恢复 sandbox，新容器自动带上代理环境变量并接入新创建的
 internal 网络。旧版本 `docker-compose`（无 compose v2 插件）将命令中的
 `docker compose` 换成 `docker-compose` 即可。
+
+如果修改了 `EIDO_GATEWAY_NET_SUBNET`，还需要先停止 gateway 并删除已存在的 `eido-net`：
+Compose 会复用同名网络，不会自动迁移它的子网。
 
 ---
 

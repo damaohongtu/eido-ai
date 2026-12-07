@@ -2,10 +2,12 @@
 Configuration management for the application.
 """
 
+from functools import lru_cache
+from ipaddress import IPv4Network, ip_network
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # 工作区根目录（backend/app/core/ → backend/app/ → backend/ → workspace/）
@@ -44,6 +46,36 @@ def parse_egress_allowlist(raw: str) -> frozenset[tuple[str, int]]:
             raise ValueError(f"egress 白名单端口越界: {item!r}")
         entries.add((host, port))
     return frozenset(entries)
+
+
+@lru_cache(maxsize=16)
+def _parse_user_net_subnet_pools(raw: str) -> tuple[IPv4Network, ...]:
+    pools: list[IPv4Network] = []
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "/" not in item:
+            # 裸地址会被 ip_network 当成 /32，几乎必然是配置手误
+            raise ValueError(f"用户网络子网池条目缺少前缀长度: {item!r}")
+        try:
+            # strict 模式要求地址是网络地址，避免 10.0.0.1/24 这类手误被静默纠正
+            network = ip_network(item, strict=True)
+        except ValueError as exc:
+            raise ValueError(f"用户网络子网池条目非法: {item!r}") from exc
+        if network.version != 4:
+            raise ValueError(f"用户网络子网池仅支持 IPv4: {item!r}")
+        pools.append(network)
+    return tuple(pools)
+
+
+def parse_user_net_subnet_pools(raw: str) -> tuple[IPv4Network, ...]:
+    """解析 ``EIDO_USER_NET_SUBNET_POOL``（逗号分隔的 IPv4 CIDR）。
+
+    留空表示不启用固定子网池，继续由 Docker 默认地址池分配。
+    非网络地址（如 ``10.0.0.1/24``）、IPv6、非法 CIDR 均抛 ValueError。
+    """
+    return _parse_user_net_subnet_pools(raw)
 
 
 class Settings(BaseSettings):
@@ -149,6 +181,12 @@ class Settings(BaseSettings):
     EIDO_USER_EGRESS_ALLOWLIST: str = ""
     # gateway 内 egress 正向代理监听端口（仅 gateway 角色使用）
     EIDO_USER_EGRESS_PORT: int = Field(default=8888, ge=1, le=65535)
+    # 每用户沙盒网络的子网池（逗号分隔 IPv4 CIDR）；留空则由 Docker 默认地址池分配。
+    # 配置后 gateway 创建 user 网络时会从池中挑选未被占用的子网，避免默认池耗尽/与
+    # VPC、VPN 路由冲突。仅 docker 编排后端生效，k8s 模式忽略该配置。
+    EIDO_USER_NET_SUBNET_POOL: str = ""
+    # 从池中切分给单个用户网络的子网前缀长度（例如池 /16 + 24 表示每个用户 /24）
+    EIDO_USER_NET_SUBNET_SIZE: int = Field(default=24, ge=8, le=30)
 
     # 管理员白名单（逗号分隔 user_id），命中者上传/修改的技能写入 system 区
     EIDO_ADMIN_USERS: str = "admin"
@@ -255,6 +293,11 @@ class Settings(BaseSettings):
         return bool(self.EIDO_USER_EGRESS_ALLOWLIST.strip())
 
     @property
+    def user_net_subnet_pools(self) -> tuple[IPv4Network, ...]:
+        """每用户网络的子网池；空元组表示沿用 Docker 默认地址池。"""
+        return parse_user_net_subnet_pools(self.EIDO_USER_NET_SUBNET_POOL)
+
+    @property
     def sandbox_orchestrator_mode(self) -> str:
         """编排后端模式：docker（Docker SDK + docker.sock）或 k8s（K8s API）。"""
         return (self.EIDO_SANDBOX_MODE or "local").strip().lower()
@@ -330,6 +373,17 @@ class Settings(BaseSettings):
         if not isinstance(v, str) or not v.strip():
             return v
         return v.rstrip("/") + "/"
+
+    @model_validator(mode="after")
+    def validate_user_net_subnet_pool(self) -> "Settings":
+        """启动时校验子网池：语法、IPv4、以及切分大小不小于池前缀。"""
+        for pool in parse_user_net_subnet_pools(self.EIDO_USER_NET_SUBNET_POOL):
+            if self.EIDO_USER_NET_SUBNET_SIZE < pool.prefixlen:
+                raise ValueError(
+                    f"EIDO_USER_NET_SUBNET_SIZE={self.EIDO_USER_NET_SUBNET_SIZE} "
+                    f"必须不小于子网池 {pool} 的前缀长度 /{pool.prefixlen}"
+                )
+        return self
 
     class Config:
         env_file = ".env"

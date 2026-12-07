@@ -126,6 +126,10 @@ services:
       # user 容器出网白名单（逗号分隔 host:port；* 表示放行全部目标），仅放行命中项，其余经 egress 代理拒绝
       - EIDO_USER_EGRESS_ALLOWLIST=${EIDO_USER_EGRESS_ALLOWLIST:-}
       - EIDO_USER_EGRESS_PORT=${EIDO_USER_EGRESS_PORT:-8888}
+      # 每用户网络子网池（逗号分隔 IPv4 CIDR）；留空则沿用 Docker 默认地址池。
+      # 配置后每个 user 网络从池中分配 EIDO_USER_NET_SUBNET_SIZE 大小的子网。
+      - EIDO_USER_NET_SUBNET_POOL=${EIDO_USER_NET_SUBNET_POOL-10.212.0.0/16}
+      - EIDO_USER_NET_SUBNET_SIZE=${EIDO_USER_NET_SUBNET_SIZE:-24}
       # 受信网关头开关：仅 user 容器需要，gateway 必须为 0
       # 否则 gateway 误入 user-runtime 分支，丢失 auth 等路由
       - EIDO_TRUST_GATEWAY=0
@@ -220,6 +224,11 @@ networks:
   eido-net:
     name: eido-net
     driver: bridge
+    # 固定 gateway 网络的子网，避免 Docker 默认池选中与 VPC/VPN 重叠的网段。
+    # 已有网络不会自动迁移：修改后需删除并重建 eido-net（gateway 随 compose 重建）。
+    ipam:
+      config:
+        - subnet: ${EIDO_GATEWAY_NET_SUBNET:-10.211.0.0/24}
 
 volumes:
   # 单容器持久化：chat_sessions.db / scheduled_tasks.db / projects/ / workspaces/。

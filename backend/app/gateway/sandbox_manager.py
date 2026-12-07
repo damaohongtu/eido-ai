@@ -26,6 +26,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from ipaddress import IPv4Network, ip_network
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +38,7 @@ from app.core.tenant_credentials import (
     safe_user_id,
     token_secret,
 )
+from app.gateway.net_pool import allocate_user_subnet
 
 logger = logging.getLogger(__name__)
 
@@ -292,20 +294,74 @@ class SandboxManager:
         except NotFound:
             # 配置了出网白名单时，user 网络设为 internal：容器无法直连外网，
             # 只能访问同网络内的 eido-gateway（模型 relay + egress 代理）。
-            network = self._docker.networks.create(
-                name,
-                driver="bridge",
-                internal=settings.egress_enabled,
-                labels={
-                    "io.eido.role": "user-network",
-                    "io.eido.user_id": user_id,
-                },
-            )
+            network = self._create_user_network(name, user_id)
         network.reload()
         gateway = self._docker.containers.get(settings.EIDO_GATEWAY_CONTAINER)
         if gateway.id not in network.attrs.get("Containers", {}):
             network.connect(gateway, aliases=["eido-gateway"])
         return name
+
+    def _create_user_network(self, name: str, user_id: str):
+        """创建用户网络；配置子网池时在池内分配未占用网段。
+
+        分配与创建放在进程级锁内，避免并发用户拿到同一子网。池已满时抛
+        :class:`SubnetPoolExhausted`，由调用方记录并让本次沙盒创建失败。
+        """
+        from docker.errors import APIError
+        from docker.types import IPAMConfig, IPAMPool
+
+        labels = {"io.eido.role": "user-network", "io.eido.user_id": user_id}
+        pools = settings.user_net_subnet_pools
+        if not pools:
+            return self._docker.networks.create(
+                name,
+                driver="bridge",
+                internal=settings.egress_enabled,
+                labels=labels,
+            )
+
+        last_error: Exception | None = None
+        with self._lock:
+            for _ in range(3):
+                subnet = allocate_user_subnet(
+                    pools,
+                    settings.EIDO_USER_NET_SUBNET_SIZE,
+                    self._used_subnets(),
+                )
+                try:
+                    network = self._docker.networks.create(
+                        name,
+                        driver="bridge",
+                        internal=settings.egress_enabled,
+                        labels={**labels, "io.eido.subnet": str(subnet)},
+                        ipam=IPAMConfig(pool_configs=[IPAMPool(subnet=str(subnet))]),
+                    )
+                except APIError as exc:
+                    # 池外客户端刚好占用了同一网段：重新扫描后重试。
+                    if "overlap" not in str(exc).lower():
+                        raise
+                    last_error = exc
+                    continue
+                logger.info("用户网络已分配子网 %s user=%s", subnet, user_id)
+                return network
+        raise RuntimeError(f"为用户 {user_id} 创建 Docker 网络失败: {last_error}")
+
+    def _used_subnets(self) -> list[IPv4Network]:
+        """当前 Docker 已占用的 IPv4 子网（跨项目），分配时用于避让。"""
+        used: list[IPv4Network] = []
+        for network in self._docker.networks.list():
+            configs = (network.attrs.get("IPAM") or {}).get("Config") or []
+            for config in configs:
+                subnet = (config or {}).get("Subnet")
+                if not subnet:
+                    continue
+                try:
+                    net = ip_network(subnet, strict=False)
+                except ValueError:
+                    continue
+                if isinstance(net, IPv4Network):
+                    used.append(net)
+        return used
 
     def _ensure_running_docker(self, user_id: str) -> SandboxHandle:
         with self._docker_locks.setdefault(user_id, threading.RLock()):

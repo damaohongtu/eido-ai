@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from app.core.config import settings
+from app.core.config import EGRESS_ALLOW_ALL_ENTRY, settings
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,9 @@ def deny_body(host: str, port: int) -> bytes:
 
 
 def admit(allowlist: frozenset[tuple[str, int]], host: str, port: int) -> bool:
-    """精确匹配 (host, port)；host 忽略大小写。"""
+    """精确匹配 (host, port)，host 忽略大小写；白名单含 ``*`` 时放行全部。"""
+    if EGRESS_ALLOW_ALL_ENTRY in allowlist:
+        return True
     return (host.strip().lower(), port) in allowlist
 
 

@@ -11,18 +11,24 @@ from pydantic_settings import BaseSettings
 # 工作区根目录（backend/app/core/ → backend/app/ → backend/ → workspace/）
 _WORKSPACE_ROOT = Path(__file__).parents[3]
 
+# 白名单通配条目：命中表示放行全部 host:port（端口 0 仅作占位，不参与匹配）
+EGRESS_ALLOW_ALL_ENTRY: tuple[str, int] = ("*", 0)
+
 
 def parse_egress_allowlist(raw: str) -> frozenset[tuple[str, int]]:
     """解析 ``"host:port[,host:port...]"`` 为 ``(host, port)`` 集合。
 
     host 与 port 均精确匹配：开发环境填 ``10.0.0.5:8080``，生产填
-    ``api.example.com:443``。非法条目（缺端口、端口非整数或越界）抛
-    ValueError，遵循「边界处快速失败」原则。
+    ``api.example.com:443``。特殊条目 ``*``（或 ``*:*``）表示放行全部目标。
+    非法条目（缺端口、端口非整数或越界）抛 ValueError，遵循「边界处快速失败」原则。
     """
     entries: set[tuple[str, int]] = set()
     for item in (raw or "").split(","):
         item = item.strip()
         if not item:
+            continue
+        if item in ("*", "*:*"):
+            entries.add(EGRESS_ALLOW_ALL_ENTRY)
             continue
         host, sep, port_str = item.rpartition(":")
         if not sep:

@@ -34,6 +34,22 @@ def test_parse_egress_allowlist_empty() -> None:
     assert parse_egress_allowlist("  , ") == frozenset()
 
 
+def test_parse_egress_allowlist_allow_all() -> None:
+    assert parse_egress_allowlist("*") == {("*", 0)}
+    assert parse_egress_allowlist(" *:* ") == {("*", 0)}
+    assert parse_egress_allowlist("*,api.example.com:443") == {
+        ("*", 0),
+        ("api.example.com", 443),
+    }
+
+
+def test_admit_allow_all_matches_any_target() -> None:
+    allow = parse_egress_allowlist("*")
+    assert admit(allow, "evil.example.com", 443)
+    assert admit(allow, "8.134.83.141", 33333)
+    assert admit(allow, "any.host", 1)
+
+
 def test_parse_egress_allowlist_missing_port() -> None:
     with pytest.raises(ValueError, match="缺少端口"):
         parse_egress_allowlist("api.example.com")
@@ -181,6 +197,31 @@ async def test_connect_allowed_establishes_tunnel() -> None:
         host="127.0.0.1",
         port=_free_port(),
         allowlist=frozenset({("127.0.0.1", echo_port)}),
+    )
+    await proxy.start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy._port)
+        writer.write(
+            f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{echo_port}\r\n\r\n".encode()
+        )
+        await writer.drain()
+        status = await reader.readuntil(b"\r\n\r\n")
+        assert b"200 Connection Established" in status
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await proxy.stop()
+        echo.close()
+        await echo.wait_closed()
+
+
+async def test_connect_allowed_with_allow_all() -> None:
+    echo, echo_port = await _start_echo_server()
+    proxy = EgressProxy(
+        host="127.0.0.1",
+        port=_free_port(),
+        allowlist=parse_egress_allowlist("*"),
     )
     await proxy.start()
     try:

@@ -168,6 +168,9 @@ EIDO_USER_EGRESS_ALLOWLIST=baidu.com:443,www.baidu.com:443,8.134.83.141:33333
 - 条目不含协议，HTTPS 用 `:443`，HTTP 用实际端口；端口省略或非法会导致 gateway 启动失败。
 - 只放行精确的 `host:port`，不会自动匹配子域名或重定向目标。例如 `https://baidu.com`
   会 301 到 `https://www.baidu.com`，需要把两者都加入。
+- 特殊条目 `*`（或 `*:*`）表示放行全部目标，但仍保留 internal 网络与代理，适合需要统一
+  出口审计的场景。忽略代理环境变量的程序（裸 socket、SSH 等）在 internal 网络下仍会被阻断；
+  需要完全直连时请留空白名单。
 - 留空表示不限出网（旧行为）；生产环境建议显式配置。
 - 模型 relay、`localhost` 已通过 `no_proxy` 直连，不需要也不应加入白名单。
 

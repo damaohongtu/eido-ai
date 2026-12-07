@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { ViewType, ChatSession, Project } from '../types';
 import { getAssetUrl } from '../config';
 import { api, NavigationSearchResult } from '../services/api';
+import { copyText } from '../utils/clipboard';
 import Brand from './Brand';
 
 const SIDEBAR_COLLAPSE_STORAGE_KEY = 'eido_sidebar_collapse_v1';
@@ -155,12 +156,12 @@ const Sidebar: React.FC<SidebarProps> = ({
   }
 
   async function copyApiKey() {
-    try {
-      await navigator.clipboard.writeText(apiKey);
-      setApiKeyStatus('已复制');
-    } catch {
+    if (!apiKey) {
       setApiKeyStatus('请选择密钥并手动复制');
+      return;
     }
+    const ok = await copyText(apiKey);
+    setApiKeyStatus(ok ? '已复制' : '复制失败，请选择密钥并手动复制');
   }
   const [collapsePreferences, setCollapsePreferences] = useState<SidebarCollapsePreferences>(loadCollapsePreferences);
   const userMenuRef = useRef<HTMLDivElement>(null);

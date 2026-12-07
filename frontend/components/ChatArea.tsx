@@ -13,6 +13,7 @@ import {
   SUPPORTED_FILE_HINT,
 } from '../utils/supportedFiles';
 import Mermaid from './Mermaid';
+import CodeBlock from './CodeBlock';
 import ModelSelector from './ModelSelector';
 import RuntimeModeSelector from './RuntimeModeSelector';
 import TurnActivity from './TurnActivity';
@@ -140,6 +141,9 @@ const ChatArea: React.FC<ChatAreaProps> = ({
         );
       }
       return <code className={className} {...props}>{children}</code>;
+    },
+    pre({ children }: any) {
+      return <CodeBlock>{children}</CodeBlock>;
     },
     img({ node, src, alt, ...props }: any) {
       // 外部 URL 和 data URL 直接使用；本地/工作区路径通过 API 代理预览

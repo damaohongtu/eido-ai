@@ -114,6 +114,11 @@ export function useChatController({
     pos: { top: 0, left: 0 },
   });
   const scrollRef = useRef<HTMLDivElement>(null);
+  // 用户正在消息区按下鼠标/触摸（很可能在拖选文本），此时不要自动滚动抢走选区
+  const userSelectingRef = useRef(false);
+  const lastScrollSessionIdRef = useRef<string | null>(null);
+  // 用户是否停留在底部：由滚动事件维护，避免内容增长后再判断导致误判
+  const stickToBottomRef = useRef(true);
   const inputRef = useRef<any>(null);
   const mentionMenuRef = useRef<HTMLDivElement>(null);
   const inputContainerRef = useRef<HTMLDivElement>(null);
@@ -416,10 +421,61 @@ export function useChatController({
   }, [mentionMenu.visible, mentionMenu.index, mentionMenu.filter]);
 
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const markSelecting = (event: Event) => {
+      const el = scrollRef.current;
+      const target = event.target;
+      if (el && target instanceof Node && el.contains(target)) {
+        userSelectingRef.current = true;
+      }
+    };
+    const clearSelecting = () => {
+      userSelectingRef.current = false;
+    };
+    document.addEventListener('mousedown', markSelecting);
+    document.addEventListener('touchstart', markSelecting, { passive: true });
+    window.addEventListener('mouseup', clearSelecting);
+    window.addEventListener('touchend', clearSelecting);
+    window.addEventListener('touchcancel', clearSelecting);
+    window.addEventListener('blur', clearSelecting);
+    return () => {
+      document.removeEventListener('mousedown', markSelecting);
+      document.removeEventListener('touchstart', markSelecting);
+      window.removeEventListener('mouseup', clearSelecting);
+      window.removeEventListener('touchend', clearSelecting);
+      window.removeEventListener('touchcancel', clearSelecting);
+      window.removeEventListener('blur', clearSelecting);
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      stickToBottomRef.current =
+        el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [session?.id]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // 切换会话时直接回到底部
+    if (lastScrollSessionIdRef.current !== session?.id) {
+      lastScrollSessionIdRef.current = session?.id ?? null;
+      userSelectingRef.current = false;
+      stickToBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
     }
-  }, [session?.messages, activeSessionRunning]);
+    // 用户正在拖选、已有选区，或已向上滚动查看历史时不打扰
+    if (userSelectingRef.current) return;
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) return;
+    if (!stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [session?.messages, session?.id, activeSessionRunning]);
 
   // 当切换到财报点评技能的新会话时，自动设置默认输入
   useEffect(() => {

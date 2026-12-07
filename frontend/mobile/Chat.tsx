@@ -17,6 +17,7 @@ import {
 } from '../utils/projectFiles';
 import { SUPPORTED_FILE_ACCEPT } from '../utils/supportedFiles';
 import ModelSelector from '../components/ModelSelector';
+import CodeBlock from '../components/CodeBlock';
 import RuntimeModeSelector from '../components/RuntimeModeSelector';
 import TurnActivity from '../components/TurnActivity';
 const Mermaid = lazy(() => import('../components/Mermaid'));
@@ -90,6 +91,7 @@ export default function Chat(props: ChatAreaProps) {
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 components={{
+                  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
                   a: ({ href, children }) => {
                     const path = href && normalizeWorkspacePath(href);
                     return (

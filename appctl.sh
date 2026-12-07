@@ -2,70 +2,57 @@
 # =============================================================================
 # appctl.sh —— eido-gateway / cas-server / 用户沙盒的统一启停管理
 #
-# 宿主机端口（可通过 GATEWAY_PORT / CAS_PORT 覆盖）：
-#   eido-gateway : 60088  ->  容器 80
-#   cas-server   : 60086  ->  容器 8080
+# 脚本不读取、不写入、也不内置任何业务配置：端口、镜像、认证、出网白名单、
+# 子网等全部由 compose 读取 .env 决定。脚本只负责指定 .env 路径，并管理
+# 容器生命周期与用户沙盒回收。
 #
-# 迁移到新服务器时，只需要修改下面的 HOST_IP 这一行；也可以临时覆盖：
-#   HOST_IP=10.0.0.12 ./appctl.sh
+# 指定 .env（默认 docker/.env）：
+#   ./appctl.sh --env-file /srv/eido/runtime.env restart gateway
+#   ENV_FILE=/srv/eido/runtime.env ./appctl.sh status
 #
 # 用法：
-#   ./appctl.sh                         # 启动（等同于 start all）
-#   ./appctl.sh start   [all|gateway|cas]...
-#   ./appctl.sh stop    [all|gateway|cas]...
-#   ./appctl.sh restart [all|gateway|cas]...
-#   ./appctl.sh status                  # 容器状态 + 用户沙盒 + 网络子网
-#   ./appctl.sh sandboxes               # 只列出用户沙盒容器
-#   ./appctl.sh config                  # 只生成/刷新 docker/.env，不启动容器
-#   ./appctl.sh logs    [gateway|cas|all]
+#   ./appctl.sh [--env-file PATH] start   [all|gateway|cas]...
+#   ./appctl.sh [--env-file PATH] stop    [all|gateway|cas]...
+#   ./appctl.sh [--env-file PATH] restart [all|gateway|cas]...
+#   ./appctl.sh [--env-file PATH] status
+#   ./appctl.sh [--env-file PATH] sandboxes
+#   ./appctl.sh [--env-file PATH] config      # 打印 compose 解析后的配置
+#   ./appctl.sh [--env-file PATH] logs [gateway|cas|all]
 #
 # 行为说明：
-#   - stop/restart gateway 会自动停止并删除全部用户沙盒容器及其独立网络，
-#     用户数据卷保留；下次使用该用户时 gateway 会自动重建沙盒。
-#   - restart gateway 时若 docker/.env 中 EIDO_GATEWAY_NET_SUBNET 与现有 eido-net
-#     不一致，会自动重建 eido-net（cas-server 会一并重建）。
+#   - stop / restart gateway 会自动停止并删除全部用户沙盒容器及其每用户网络，
+#     用户数据卷保留；下次使用时由 gateway 自动重建。
+#   - restart gateway：只重建 gateway，不动 cas 与 eido-net。
+#   - restart cas：只重建 cas，不动 gateway、沙盒与网络。
+#   - restart all（等价于 restart）：compose down 后重建 gateway、cas，
+#     eido-net 一并重建，因此修改任何网络相关配置（含 EIDO_GATEWAY_NET_SUBNET）
+#     后用它可以生效。
 #   - 修改 EIDO_USER_EGRESS_ALLOWLIST / EIDO_USER_NET_SUBNET_POOL /
-#     EIDO_USER_NET_SUBNET_SIZE 后执行 `./appctl.sh restart gateway` 即生效。
-#   - restart cas 只重建 cas-server，不动 gateway 与用户沙盒。
+#     EIDO_USER_NET_SUBNET_SIZE 后用 restart gateway 生效。
 # =============================================================================
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 ROOT="$(pwd)"
 
-# ==================== 迁移到新服务器时，只需要改这一行 ====================
-HOST_IP="${HOST_IP:-127.0.0.1}"
-# ========================================================================
-
-GATEWAY_PORT="${GATEWAY_PORT:-60088}"
-CAS_PORT="${CAS_PORT:-60086}"
-
-# 独立 compose 项目名，避免与同名目录下的其它 compose 项目互相影响
+# 编排参数（与业务配置无关，可按部署环境覆盖）
 PROJECT_NAME="${PROJECT_NAME:-eido}"
-
-ENV_FILE="${ENV_FILE:-$ROOT/docker/.env}"
 COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/docker/docker-compose.yml}"
-
-# gateway 网络名（compose 中 eido-net 固定 name，不随项目名前缀变化）
+ENV_FILE="${ENV_FILE:-$ROOT/docker/.env}"
 NET_NAME="${EIDO_NET:-eido-net}"
-
-# 停止用户沙盒容器的超时（秒）
 SANDBOX_STOP_TIMEOUT="${SANDBOX_STOP_TIMEOUT:-30}"
 
-GATEWAY_PUBLIC_URL="http://${HOST_IP}:${GATEWAY_PORT}"
-CAS_PUBLIC_URL="http://${HOST_IP}:${CAS_PORT}/cas/"
-
-# 由 configure_env 解析后的实际镜像；check_images 使用
-GATEWAY_IMAGE=""
-USER_IMAGE=""
-CAS_IMAGE=""
-
-# ensure_gateway_network 置位：eido-net 是否被重建
-NET_RECREATED=0
+# compose 中固定的容器名
+GATEWAY_CONTAINER="eido-gateway"
+CAS_CONTAINER="cas-server"
 
 log()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[警告]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+}
 
 # 兼容 docker compose 插件与独立版 docker-compose
 run_compose() {
@@ -88,143 +75,9 @@ require_docker() {
   docker info >/dev/null 2>&1 || die "无法访问 Docker daemon（请检查权限或 daemon 状态）"
 }
 
-ensure_env_file() {
-  if [[ -f "$ENV_FILE" ]]; then
-    return
-  fi
-  local example="$ROOT/docker/.env.example"
-  [[ -f "$example" ]] || die "缺少 $ENV_FILE，且未找到 $example"
-  install -m 600 "$example" "$ENV_FILE"
-  log "已根据 docker/.env.example 生成 $ENV_FILE（模型 Key 请在该文件中填写）"
-}
-
-get_env() {
-  sed -nE "s/^[[:space:]]*$1=(.*)$/\1/p" "$ENV_FILE" | tail -n 1
-}
-
-has_env_key() {
-  grep -qE "^[[:space:]]*$1=" "$ENV_FILE"
-}
-
-# 覆盖或追加一个配置项，保留其它已有配置
-set_env() {
-  local key="$1" value="$2" tmp
-  tmp="$(mktemp)"
-  grep -vE "^[[:space:]]*#?[[:space:]]*${key}=" "$ENV_FILE" >"$tmp" || true
-  printf '%s=%s\n' "$key" "$value" >>"$tmp"
-  mv "$tmp" "$ENV_FILE"
-}
-
-# 仅在 key 完全缺失时写入默认值；已有值（包括显式留空）保持不变
-ensure_env_default() {
-  local key="$1" value="$2"
-  if ! has_env_key "$key"; then
-    set_env "$key" "$value"
-  fi
-}
-
-# 镜像 tag 优先级：环境变量 > .env 现有值 > 内置默认
-resolve_image() {
-  local from_env="${1:-}" key="$2" default="$3" value
-  value="$from_env"
-  [[ -n "$value" ]] || value="$(get_env "$key")"
-  [[ -n "$value" ]] || value="$default"
-  printf '%s' "$value"
-}
-
-gen_secret() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 32
-  else
-    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
-  fi
-}
-
-# 展开 ~；若配置来自另一台机器（旧绝对路径不存在），回退到当前用户 HOME 下的默认目录
-resolve_dir() {
-  local key="$1" default_dir="$2" value parent
-  value="$(get_env "$key")"
-  value="${value/#\~/$HOME}"
-  if [[ -z "$value" ]]; then
-    value="$default_dir"
-  else
-    case "$value" in
-      /*)
-        parent="${value%/*}"
-        [[ -d "$parent" ]] || value="$default_dir"
-        ;;
-    esac
-  fi
-  set_env "$key" "$value"
-}
-
-# 所有对外地址都由 HOST_IP + 端口推导，迁移时无需改动其它配置
-configure_env() {
-  ensure_env_file
-
-  set_env EIDO_PORT "$GATEWAY_PORT"
-  set_env CAS_PORT "$CAS_PORT"
-  # 让直接执行 docker-compose -f docker/docker-compose.yml up -d 也能落到这两个服务
-  set_env COMPOSE_PROFILES "sandbox,cas"
-  set_env AUTH_DISABLED "False"
-  set_env CAS_SERVER_URL "$CAS_PUBLIC_URL"
-  # 浏览器走 HOST_IP:60086，gateway 容器内走 eido-net 的 cas-server:8080
-  set_env CAS_INTERNAL_URL "http://cas-server:8080/cas/"
-  set_env CAS_SERVICE_URL "${GATEWAY_PUBLIC_URL}/ai-eido/api/v1/auth/callback"
-  set_env FRONTEND_URL "${GATEWAY_PUBLIC_URL}/ai-eido/"
-
-  # 只在首次缺失时生成，避免每次重启导致登录态失效
-  [[ -n "$(get_env EIDO_GATEWAY_SECRET)" ]] || set_env EIDO_GATEWAY_SECRET "$(gen_secret)"
-  [[ -n "$(get_env SESSION_SECRET_KEY)" ]] || set_env SESSION_SECRET_KEY "$(gen_secret)"
-
-  # 使用本地已有镜像（compose 已设 pull_policy: never，不会联网拉取）
-  GATEWAY_IMAGE="$(resolve_image "${EIDO_GATEWAY_IMAGE:-}" EIDO_GATEWAY_IMAGE damaohongtu/eido-gateway:beta-20261207-4)"
-  USER_IMAGE="$(resolve_image "${EIDO_USER_IMAGE:-}" EIDO_USER_IMAGE damaohongtu/eido-user:beta-20261207-4)"
-  CAS_IMAGE="$(resolve_image "${CAS_IMAGE:-}" CAS_IMAGE apereo/cas:6.6.10)"
-  set_env EIDO_GATEWAY_IMAGE "$GATEWAY_IMAGE"
-  set_env EIDO_USER_IMAGE "$USER_IMAGE"
-  set_env CAS_IMAGE "$CAS_IMAGE"
-
-  # 固定子网配置：只补默认值，不覆盖已有配置（显式留空表示回退 Docker 默认池）
-  ensure_env_default EIDO_GATEWAY_NET_SUBNET "$(resolve_image "${EIDO_GATEWAY_NET_SUBNET:-}" EIDO_GATEWAY_NET_SUBNET 10.211.0.0/24)"
-  ensure_env_default EIDO_USER_NET_SUBNET_POOL "$(resolve_image "${EIDO_USER_NET_SUBNET_POOL:-}" EIDO_USER_NET_SUBNET_POOL 10.212.0.0/16)"
-  ensure_env_default EIDO_USER_NET_SUBNET_SIZE "$(resolve_image "${EIDO_USER_NET_SUBNET_SIZE:-}" EIDO_USER_NET_SUBNET_SIZE 24)"
-
-  resolve_dir CLAUDE_DIR "$HOME/.claude"
-  resolve_dir LOG_DIR "$HOME/eido-logs"
-  local log_dir
-  log_dir="$(get_env LOG_DIR)"
-  mkdir -p "$log_dir/gateway" "$log_dir/nginx" 2>/dev/null || true
-}
-
-check_images() {
-  local image
-  for image in "$GATEWAY_IMAGE" "$USER_IMAGE" "$CAS_IMAGE"; do
-    if docker image inspect "$image" >/dev/null 2>&1; then
-      log "使用本地镜像：$image"
-    else
-      warn "本地未找到镜像 $image；pull_policy=never 不会自动拉取，请先 docker load 或构建"
-    fi
-  done
-}
-
-wait_http() {
-  local name="$1" url="$2" timeout="${3:-120}" elapsed=0
-  if ! command -v curl >/dev/null 2>&1; then
-    warn "未安装 curl，跳过 ${name} 就绪检查"
-    return 0
-  fi
-  log "等待 ${name} 就绪：${url}"
-  while (( elapsed < timeout )); do
-    if curl -fsS -o /dev/null --max-time 5 "$url" 2>/dev/null; then
-      log "${name} 已就绪"
-      return 0
-    fi
-    sleep 3
-    elapsed=$((elapsed + 3))
-  done
-  warn "${name} 在 ${timeout}s 内未就绪，请查看日志：./appctl.sh logs"
-  return 1
+require_env_file() {
+  [[ -f "$ENV_FILE" ]] \
+    || die "未找到 .env：$ENV_FILE（请从 docker/.env.example 复制并填写，或用 --env-file 指定）"
 }
 
 # ---------------------------------------------------------------- #
@@ -252,7 +105,7 @@ network_subnets() {
     | xargs 2>/dev/null || true
 }
 
-# 强制删除网络：先断开所有残留端点（仅用于 eido 自有的每用户网络 / 已 down 的 eido-net）
+# 强制删除网络：先断开所有残留端点
 remove_network_force() {
   local net="$1" c
   docker network inspect "$net" >/dev/null 2>&1 || return 0
@@ -281,8 +134,7 @@ cleanup_sandboxes() {
   log "用户沙盒已回收"
 }
 
-# 删除所有每用户网络。出网白名单 / 子网池变更只有重建网络才会生效，
-# 所以 stop / restart gateway 都会调用这里。
+# 删除所有每用户网络（出网白名单 / 子网池变更需重建网络才生效）
 cleanup_user_networks() {
   local names net
   names="$(user_network_names)"
@@ -295,51 +147,48 @@ cleanup_user_networks() {
   done
 }
 
-# eido-net 子网与配置不一致时重建（Docker/Compose 不会自动迁移已存在网络的子网）
-ensure_gateway_network() {
-  NET_RECREATED=0
-  local desired current
-  desired="$(get_env EIDO_GATEWAY_NET_SUBNET)"
-  desired="${desired:-10.211.0.0/24}"
-  current="$(network_subnets "$NET_NAME")"
-  if [[ -z "$current" ]]; then
-    return 0
-  fi
-  if [[ "$current" != "$desired" ]]; then
-    warn "${NET_NAME} 现有子网 ${current}，配置为 ${desired}；重建网络（cas-server 会一并重建）"
-    compose down >/dev/null 2>&1 || true
-    remove_network_force "$NET_NAME"
-    NET_RECREATED=1
-  fi
-  return 0
+# 等待容器就绪：有 healthcheck 等 healthy，否则等 running
+wait_container() {
+  local name="$1" timeout="${2:-120}" elapsed=0 state
+  while (( elapsed < timeout )); do
+    state="$(docker inspect "$name" \
+      --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+      2>/dev/null || true)"
+    case "$state" in
+      healthy|running)
+        log "${name} 已启动（${state}）"
+        return 0
+        ;;
+      unhealthy|exited|dead)
+        warn "${name} 状态异常：${state}，请查看：./appctl.sh logs"
+        return 1
+        ;;
+    esac
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  warn "${name} 在 ${timeout}s 内未就绪，请查看：./appctl.sh logs"
+  return 1
 }
 
 # ---------------------------------------------------------------- #
 #  服务选择                                                          #
 # ---------------------------------------------------------------- #
 
-# 由命令参数生成 SERVICES 数组（all|gateway|cas）
 SERVICES=()
+
 parse_services() {
-  local arg normalized
+  local arg
   SERVICES=()
   for arg in "$@"; do
     case "$arg" in
-      all) normalized="all" ;;
-      gateway|eido-gateway|eido) normalized="gateway" ;;
-      cas|cas-server) normalized="cas" ;;
+      all) SERVICES=(all); return 0 ;;
+      gateway|eido-gateway|eido) SERVICES+=("gateway") ;;
+      cas|cas-server) SERVICES+=("cas") ;;
       *) die "未知服务：$arg（可选：all、gateway、cas）" ;;
     esac
-    SERVICES+=("$normalized")
   done
   ((${#SERVICES[@]})) || SERVICES=(all)
-  # all 与具体服务混写时，等价于 all
-  for arg in "${SERVICES[@]}"; do
-    if [[ "$arg" == "all" ]]; then
-      SERVICES=(all)
-      return 0
-    fi
-  done
 }
 
 want_service() {
@@ -350,12 +199,12 @@ want_service() {
   return 1
 }
 
+is_all() {
+  [[ "${SERVICES[0]}" == "all" ]]
+}
+
 print_hints() {
   echo
-  log "前端地址：${GATEWAY_PUBLIC_URL}/ai-eido/"
-  log "健康检查：${GATEWAY_PUBLIC_URL}/ai-eido/health"
-  log "CAS 地址：${CAS_PUBLIC_URL}"
-  log "CAS 测试账号：casuser/Mellon、test1/123456、admin/admin123"
   log "查看状态：./appctl.sh status    查看日志：./appctl.sh logs"
 }
 
@@ -365,25 +214,23 @@ print_hints() {
 
 start() {
   require_docker
-  configure_env
-  check_images
+  require_env_file
 
-  ensure_gateway_network
-  if (( NET_RECREATED )); then
-    log "启动 eido-gateway 与 cas-server（eido-net 已重建）"
-    compose up -d eido-gateway cas
-    wait_http "eido-gateway" "http://127.0.0.1:${GATEWAY_PORT}/ai-eido/health" 120 || true
-    wait_http "cas-server" "http://127.0.0.1:${CAS_PORT}/cas/login" 240 || true
+  if is_all; then
+    log "启动 eido-gateway 与 cas-server"
+    compose up -d
+    wait_container "$GATEWAY_CONTAINER" 120 || true
+    wait_container "$CAS_CONTAINER" 240 || true
   else
     if want_service gateway; then
-      log "启动 eido-gateway（宿主机 ${GATEWAY_PORT}）"
+      log "启动 eido-gateway"
       compose up -d --no-deps eido-gateway
-      wait_http "eido-gateway" "http://127.0.0.1:${GATEWAY_PORT}/ai-eido/health" 120 || true
+      wait_container "$GATEWAY_CONTAINER" 120 || true
     fi
     if want_service cas; then
-      log "启动 cas-server（宿主机 ${CAS_PORT}）"
+      log "启动 cas-server"
       compose up -d --no-deps cas
-      wait_http "cas-server" "http://127.0.0.1:${CAS_PORT}/cas/login" 240 || true
+      wait_container "$CAS_CONTAINER" 240 || true
     fi
   fi
 
@@ -392,7 +239,7 @@ start() {
 
 stop() {
   require_docker
-  ensure_env_file
+  require_env_file
 
   if want_service gateway; then
     # 先停 gateway，避免它继续拉起沙盒
@@ -411,39 +258,39 @@ stop() {
 
 restart() {
   require_docker
-  configure_env
-  check_images
+  require_env_file
 
-  # 只重启 cas：不影响 gateway 与用户沙盒
+  # 只重启 cas：不影响 gateway、沙盒与网络
   if ! want_service gateway; then
-    log "重建 cas-server（不影响 eido-gateway 与用户沙盒）"
+    log "重建 cas-server"
     compose up -d --no-deps --force-recreate cas
-    wait_http "cas-server" "http://127.0.0.1:${CAS_PORT}/cas/login" 240 || true
+    wait_container "$CAS_CONTAINER" 240 || true
     return
   fi
 
-  # gateway（或全部）：先停 gateway，再清理沙盒容器与网络，最后按新配置启动
+  # 全量重启：down 会删除 eido-net，确保网络相关配置（子网等）一并生效
+  if is_all; then
+    log "全量重建 eido-gateway、cas-server 与 ${NET_NAME}"
+    compose down >/dev/null 2>&1 || true
+    remove_network_force "$NET_NAME"
+    cleanup_sandboxes
+    cleanup_user_networks
+    compose up -d
+    wait_container "$GATEWAY_CONTAINER" 120 || true
+    wait_container "$CAS_CONTAINER" 240 || true
+    print_hints
+    return
+  fi
+
+  # 只重启 gateway：先停 gateway，再清理沙盒容器与网络，不动 cas
   log "停止 eido-gateway"
   compose stop eido-gateway >/dev/null 2>&1 || true
   cleanup_sandboxes
   cleanup_user_networks
 
-  ensure_gateway_network
-  if (( NET_RECREATED )); then
-    log "启动 eido-gateway 与 cas-server（eido-net 已重建）"
-    compose up -d eido-gateway cas
-    wait_http "eido-gateway" "http://127.0.0.1:${GATEWAY_PORT}/ai-eido/health" 120 || true
-    wait_http "cas-server" "http://127.0.0.1:${CAS_PORT}/cas/login" 240 || true
-  else
-    log "重建 eido-gateway（宿主机 ${GATEWAY_PORT}）"
-    compose up -d --no-deps --force-recreate eido-gateway
-    wait_http "eido-gateway" "http://127.0.0.1:${GATEWAY_PORT}/ai-eido/health" 120 || true
-    if want_service cas; then
-      log "重建 cas-server（宿主机 ${CAS_PORT}）"
-      compose up -d --no-deps --force-recreate cas
-      wait_http "cas-server" "http://127.0.0.1:${CAS_PORT}/cas/login" 240 || true
-    fi
-  fi
+  log "重建 eido-gateway"
+  compose up -d --no-deps --force-recreate eido-gateway
+  wait_container "$GATEWAY_CONTAINER" 120 || true
 
   print_hints
 }
@@ -452,8 +299,25 @@ restart() {
 #  查看                                                              #
 # ---------------------------------------------------------------- #
 
+# 列出用户沙盒（docker ps 不支持位置参数，按 inspect 逐个输出）
+print_user_containers() {
+  local ids id
+  ids="$(user_container_ids)"
+  if [[ -z "$ids" ]]; then
+    echo "  （无）"
+    return 0
+  fi
+  printf '  %-40s %-14s %s\n' NAME STATUS IMAGE
+  for id in $ids; do
+    docker inspect "$id" \
+      --format '{{.Name}}|{{.State.Status}}|{{.Config.Image}}' 2>/dev/null \
+      | sed 's#^/##' \
+      | awk -F'|' '{ printf "  %-40s %-14s %s\n", $1, $2, $3 }'
+  done
+}
+
 status() {
-  ensure_env_file
+  require_env_file
   if ! docker info >/dev/null 2>&1; then
     warn "无法访问 Docker daemon，无法显示状态"
     return 1
@@ -464,14 +328,7 @@ status() {
 
   echo
   log "用户沙盒"
-  local ids
-  ids="$(user_container_ids)"
-  if [[ -z "$ids" ]]; then
-    echo "  （无）"
-  else
-    # shellcheck disable=SC2086
-    docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' $ids
-  fi
+  print_user_containers
 
   echo
   log "网络"
@@ -485,18 +342,11 @@ status() {
 
 sandboxes() {
   require_docker
-  local ids
-  ids="$(user_container_ids)"
-  if [[ -z "$ids" ]]; then
-    log "没有用户沙盒容器"
-    return 0
-  fi
-  # shellcheck disable=SC2086
-  docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' $ids
+  print_user_containers
 }
 
 logs() {
-  ensure_env_file
+  require_env_file
   local service="${1:-gateway}"
   case "$service" in
     gateway|eido-gateway) service="eido-gateway" ;;
@@ -507,17 +357,43 @@ logs() {
   compose logs -f --tail=200 "$service"
 }
 
+# 打印 compose 依据 .env 解析后的最终配置
 show_config() {
-  configure_env
-  log "配置已写入 ${ENV_FILE}"
-  grep -E '^(EIDO_PORT|CAS_PORT|COMPOSE_PROFILES|EIDO_GATEWAY_IMAGE|EIDO_USER_IMAGE|CAS_IMAGE|AUTH_DISABLED|CAS_SERVER_URL|CAS_INTERNAL_URL|CAS_SERVICE_URL|FRONTEND_URL|EIDO_USER_EGRESS_ALLOWLIST|EIDO_GATEWAY_NET_SUBNET|EIDO_USER_NET_SUBNET_POOL|EIDO_USER_NET_SUBNET_SIZE|CLAUDE_DIR|LOG_DIR)=' "$ENV_FILE"
-  echo
-  warn "模型 Key（ANTHROPIC_API_KEY / GLM_API_KEY / DEEPSEEK_* 等）请在该文件中填写"
+  require_env_file
+  compose config
 }
 
-usage() {
-  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
-}
+# ---------------------------------------------------------------- #
+#  入口                                                              #
+# ---------------------------------------------------------------- #
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -e|--env-file)
+      [[ -n "${2:-}" ]] || die "--env-file 需要路径"
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --env-file=*)
+      ENV_FILE="${1#*=}"
+      shift
+      ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      die "未知选项：$1"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 cmd="${1:-start}"
 shift || true
@@ -546,9 +422,6 @@ case "$cmd" in
     ;;
   logs)
     logs "${1:-gateway}"
-    ;;
-  -h|--help|help)
-    usage
     ;;
   *)
     die "未知命令：${cmd}（可选：start、stop、restart、status、sandboxes、config、logs）"

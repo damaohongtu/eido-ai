@@ -32,6 +32,12 @@ body {
 }
 
 /* Markdown 样式 */
+.markdown-body {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .markdown-body h1 {
   @apply text-2xl font-bold mb-4 mt-6;
 }
@@ -66,6 +72,15 @@ body {
 
 .markdown-body pre {
   @apply bg-gray-800 text-gray-100 p-4 rounded-xl overflow-x-auto mb-4;
+  max-width: 100%;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+/* Keep long code inside its message so the pre owns horizontal scrolling. */
+.code-block {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .markdown-body pre code {

@@ -206,9 +206,9 @@ class ClaudeRuntime:
             return
 
         from app.core.config import settings
-        from app.services.claude.models import load_model_catalog
+        from app.services.model_settings import fetch_catalog
 
-        model_spec = load_model_catalog().find(model)
+        model_spec = (await fetch_catalog(user_id or "")).find(model)
         provider_model = model_spec.model
         provider_env = model_spec.agent_env(
             settings.claude_agent_env,
@@ -261,6 +261,7 @@ class ClaudeRuntime:
         client_signature = (
             profile.mode,
             model_spec.id,
+            model_spec.revision,
             provider_model,
             provider_env.get("ANTHROPIC_BASE_URL", ""),
             _secret_digest("ANTHROPIC_API_KEY"),

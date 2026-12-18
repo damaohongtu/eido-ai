@@ -30,11 +30,11 @@ from app.services.chat.turn import (
     resolve_chat_model,
 )
 from app.services.claude.execution_profile import resolve_runtime_mode
-from app.services.claude.models import load_model_catalog
 from app.services.files.supported_types import (
     SUPPORTED_FILE_EXTENSIONS,
     supported_extensions_label,
 )
+from app.services.model_settings import effective_catalog
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -243,7 +243,7 @@ async def control_active_chat(
         raise HTTPException(status_code=404, detail="会话不存在或不属于当前用户")
 
     try:
-        model = resolve_chat_model(request.model or session.get("model"))
+        model = resolve_chat_model(request.model or session.get("model"), user_id)
     except ChatTurnRejected as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     runtime_mode = resolve_runtime_mode(
@@ -383,7 +383,7 @@ async def health_check():
 @router.get("/models")
 async def list_models(user_id: str = Depends(get_current_user_id)):
     try:
-        return load_model_catalog().public()
+        return effective_catalog(user_id).public()
     except (OSError, ValueError) as exc:
         logger.exception("读取模型配置失败")
         raise HTTPException(status_code=500, detail=f"模型配置无效: {exc}") from exc

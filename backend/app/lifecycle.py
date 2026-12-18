@@ -53,6 +53,14 @@ async def application_lifespan(_app):
     logger.info("启动 Eido role=%s", role)
 
     async with AsyncExitStack() as cleanup:
+        if not is_sandbox:
+            from app.services.model_settings import (
+                close_model_settings_store,
+                validate_startup_models,
+            )
+
+            cleanup.callback(close_model_settings_store)
+            validate_startup_models()
         if not is_gateway:
             logger.info("会话工作区根目录: %s", get_session_workspace_manager().root)
             logger.info("项目资料根目录: %s", get_project_workspace_manager().root)

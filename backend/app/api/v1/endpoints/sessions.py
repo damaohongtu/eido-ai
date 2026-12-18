@@ -21,7 +21,7 @@ from app.services.chat.session_workspace import (
     validate_session_id,
 )
 from app.services.claude.execution_profile import RuntimeMode, resolve_runtime_mode
-from app.services.claude.models import load_model_catalog
+from app.services.model_settings import effective_catalog
 from app.services.projects.workspace import validate_project_id
 
 router = APIRouter()
@@ -46,12 +46,14 @@ class PatchSessionRequest(BaseModel):
     runtime_mode: Optional[RuntimeMode] = None
 
 
-def _validated_model_id(value: str | None) -> str | None:
+def _validated_model_id(
+    value: str | None, user_id: str, *, use_default: bool = False
+) -> str | None:
     model_id = (value or "").strip() or None
-    if model_id is None:
+    if model_id is None and not use_default:
         return None
     try:
-        return load_model_catalog().find(model_id).id
+        return effective_catalog(user_id).find(model_id).id
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -134,7 +136,7 @@ async def create_session(
                 title=body.title or "新建会话",
                 skill_id=body.skill_id,
                 project_id=body.project_id,
-                model=_validated_model_id(body.model),
+                model=_validated_model_id(body.model, user_id, use_default=True),
                 runtime_mode=_validated_runtime_mode(
                     body.runtime_mode,
                     default=(
@@ -190,7 +192,7 @@ async def patch_session(
     # 保留显式传入的 null，允许把 skill_id/project_id 清空。
     fields = body.model_dump(exclude_unset=True)
     if "model" in fields:
-        fields["model"] = _validated_model_id(fields["model"])
+        fields["model"] = _validated_model_id(fields["model"], user_id, use_default=True)
     if "runtime_mode" in fields:
         fields["runtime_mode"] = _validated_runtime_mode(
             fields["runtime_mode"], default=settings.CLAUDE_DEFAULT_RUNTIME_MODE

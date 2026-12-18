@@ -6,6 +6,7 @@ from app.api.v1.endpoints import (
     auth,
     chat,
     mcp,
+    models,
     projects,
     search,
     sessions,
@@ -18,6 +19,7 @@ from app.core.config import settings
 api_router = APIRouter()
 
 if not settings.EIDO_TRUST_GATEWAY:
+    api_router.include_router(models.router, prefix="/models", tags=["models"])
     api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
     api_router.include_router(skills.router, prefix="/skills", tags=["skills"])
     api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
@@ -45,7 +47,14 @@ else:
         ("mcp", mcp),
         ("search", search),
     ):
-        api_router.include_router(endpoints.router, prefix=f"/{prefix}", tags=[prefix])
+        dependencies = []
+        if settings.EIDO_TRUST_GATEWAY and prefix in {"chat", "sessions"}:
+            from app.services.model_settings import prepare_model_context
+
+            dependencies = [Depends(prepare_model_context)]
+        api_router.include_router(
+            endpoints.router, prefix=f"/{prefix}", tags=[prefix], dependencies=dependencies
+        )
 
     if settings.EIDO_TRUST_GATEWAY:
         from app.gateway.runtime import router as runtime_router

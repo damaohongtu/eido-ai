@@ -3,6 +3,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from app.core.auth import ensure_user_allowed
 from app.core.config import settings
 from app.core.tenant_credentials import verify_provider_token
 from app.gateway.proxy import get_proxy_client
@@ -11,32 +12,26 @@ router = APIRouter()
 _ALLOWED = {("POST", "v1/messages"), ("POST", "v1/messages/count_tokens"), ("GET", "v1/models")}
 
 
-def _provider_target(path: str):
-    """Resolve either the legacy default route or /provider/<model-id>/v1/..."""
-    from app.services.claude.models import load_model_catalog
-
-    if path.startswith("v1/"):
-        return load_model_catalog().find(None), path
-    model_id, separator, api_path = path.partition("/")
-    if not separator:
-        raise HTTPException(404, "Unsupported provider endpoint")
-    try:
-        return load_model_catalog().find(model_id), api_path
-    except (OSError, ValueError) as exc:
-        raise HTTPException(404, "Unknown model provider") from exc
-
-
 @router.api_route("/provider/{path:path}", methods=["GET", "POST"])
 async def relay_provider(path: str, request: Request):
-    model_spec, api_path = _provider_target(path)
-    if (request.method, api_path) not in _ALLOWED:
-        raise HTTPException(404, "Unsupported provider endpoint")
     authorization = request.headers.get("authorization", "")
     token = authorization.removeprefix("Bearer ") or request.headers.get("x-eido-api-key", "")
     try:
-        user_id = verify_provider_token(token)
+        user_id = ensure_user_allowed(verify_provider_token(token))
     except ValueError as exc:
         raise HTTPException(401, "Invalid provider credential") from exc
+    from app.services.model_settings import effective_catalog
+
+    catalog = effective_catalog(user_id)
+    model_id, separator, api_path = path.partition("/")
+    if path.startswith("v1/"):
+        model_id, api_path = None, path
+    try:
+        model_spec = catalog.find(model_id)
+    except ValueError as exc:
+        raise HTTPException(404, "Unknown model provider") from exc
+    if (request.method, api_path) not in _ALLOWED:
+        raise HTTPException(404, "Unsupported provider endpoint")
     headers = {
         key: value
         for key, value in request.headers.items()
@@ -49,28 +44,46 @@ async def relay_provider(path: str, request: Request):
         }
     }
     headers["accept-encoding"] = "identity"
-    provider_env = model_spec.provider.apply(settings.claude_agent_env)
-    if provider_env.get("ANTHROPIC_API_KEY"):
-        headers["x-eido-api-key"] = provider_env["ANTHROPIC_API_KEY"]
-    if provider_env.get("ANTHROPIC_AUTH_TOKEN"):
-        headers["authorization"] = f"Bearer {provider_env['ANTHROPIC_AUTH_TOKEN']}"
-    if "x-eido-api-key" not in headers and "authorization" not in headers:
-        raise HTTPException(503, "Provider credentials are not configured")
-    base = provider_env.get("ANTHROPIC_BASE_URL", "").rstrip("/") or "https://api.anthropic.com"
-    # The caller can select only the fixed API paths above, never an upstream host.
-    url = f"{base}/{api_path}"
-    if request.url.query:
-        url += "?" + request.url.query
     from app.gateway.sandbox_manager import get_sandbox_manager
+    from app.services.model_network import provider_request
 
     manager = get_sandbox_manager()
     manager.retain(user_id)
     try:
         client = get_proxy_client()
-        upstream = await client.send(
-            client.build_request(request.method, url, headers=headers, content=request.stream()),
-            stream=True,
-        )
+        body = await request.body()
+        if body and request.method == "POST":
+            import json
+
+            try:
+                payload = json.loads(body)
+            except ValueError as exc:
+                raise HTTPException(400, "Invalid provider request") from exc
+            fast_model = model_spec.provider.apply(settings.claude_agent_env).get(
+                "ANTHROPIC_SMALL_FAST_MODEL"
+            )
+            permitted = {
+                fast_model,
+                model_spec.model,
+                model_spec.provider.small_fast_model or model_spec.model,
+            }
+            if not isinstance(payload, dict) or (
+                payload.get("model") is not None and payload["model"] not in permitted
+            ):
+                raise HTTPException(400, "模型不属于当前配置")
+        try:
+            outgoing = await provider_request(
+                client,
+                model_spec,
+                request.method,
+                api_path + ("?" + request.url.query if request.url.query else ""),
+                headers=headers,
+                content=body,
+                legacy_key_header=model_spec.source == "platform",
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        upstream = await client.send(outgoing, stream=True)
     except BaseException:
         manager.release(user_id)
         raise

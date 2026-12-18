@@ -4,6 +4,7 @@ import { getAssetUrl } from '../config';
 import { api, NavigationSearchResult } from '../services/api';
 import { copyText } from '../utils/clipboard';
 import Brand from './Brand';
+import ModelSettingsModal from './ModelSettingsModal';
 
 const SIDEBAR_COLLAPSE_STORAGE_KEY = 'eido_sidebar_collapse_v1';
 
@@ -134,6 +135,7 @@ const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const displayName = currentUser.username?.trim() || currentUser.user_id || '用户';
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [apiKeyStatus, setApiKeyStatus] = useState('');
   const [apiKeyLoading, setApiKeyLoading] = useState(false);
@@ -616,6 +618,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                 role="menu"
                 className="absolute bottom-full left-0 mb-1 z-50 min-w-[7.5rem] rounded-lg border border-gray-200 bg-white py-1 shadow-lg"
               >
+                <button type="button" role="menuitem" className="w-full px-3 py-2 text-left text-sm text-gray-700 hover:bg-gray-50"
+                  onClick={() => { setUserMenuOpen(false); setModelSettingsOpen(true); }}>模型设置</button>
                 <button
                   type="button"
                   role="menuitem"
@@ -650,6 +654,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
     </aside>
+    {modelSettingsOpen && <ModelSettingsModal onClose={() => setModelSettingsOpen(false)} />}
     </>
   );
 };

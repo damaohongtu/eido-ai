@@ -19,7 +19,7 @@ from app.services.chat.session_store import (
 from app.services.chat.session_workspace import get_session_workspace_manager, validate_session_id
 from app.services.claude import runtime as claude_runtime
 from app.services.claude.execution_profile import resolve_runtime_mode
-from app.services.claude.models import load_model_catalog
+from app.services.model_settings import effective_catalog
 from app.services.projects.context import (
     ProjectContext,
     ProjectContextChanged,
@@ -38,9 +38,9 @@ class ChatTurnRejected(RuntimeError):
         self.reason = reason
 
 
-def resolve_chat_model(model: str | None) -> str:
+def resolve_chat_model(model: str | None, user_id: str = "") -> str:
     try:
-        return load_model_catalog().find(model).id
+        return effective_catalog(user_id).find(model).id
     except (OSError, ValueError) as exc:
         logger.warning("模型配置无效: %s", exc)
         raise ChatTurnRejected("input", "模型未配置，请从模型列表选择") from exc
@@ -204,7 +204,7 @@ def prepare_chat_turn(
         session = store.get_or_create_session(
             user_id,
             session_id,
-            model=resolve_chat_model(request.model),
+            model=resolve_chat_model(request.model, user_id),
             runtime_mode=request.runtime_mode or settings.CLAUDE_DEFAULT_RUNTIME_MODE,
         )
     else:
@@ -225,12 +225,12 @@ def prepare_chat_turn(
             raise ChatTurnRejected("not_found", "会话不存在或不属于当前用户")
         if session.get("project_id") != project_id:
             raise ChatTurnRejected("conflict", "会话所属项目已变化，请重试")
-        model = resolve_chat_model(request.model or session.get("model"))
+        model = resolve_chat_model(request.model or session.get("model"), user_id)
         mode = resolve_runtime_mode(
             request.runtime_mode or session.get("runtime_mode"), default="agent"
         )
         updates = {}
-        if request.model and model != session.get("model"):
+        if model != session.get("model"):
             updates["model"] = model
         if request.runtime_mode and mode != session.get("runtime_mode", "agent"):
             updates["runtime_mode"] = mode

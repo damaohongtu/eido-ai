@@ -36,6 +36,7 @@ class CapturingTaskService:
         user_id: str | None = None,
         session_id: str | None = None,
         project_context=None,
+        model=None,
     ):
         self.session_ids.append(session_id)
         self.messages.append(list(messages))

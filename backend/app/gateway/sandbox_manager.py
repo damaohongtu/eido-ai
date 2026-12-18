@@ -18,7 +18,6 @@ Sandbox Manager — 每用户独立 FastAPI 沙盒编排（docker / k8s 双后�
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import sqlite3
@@ -398,18 +397,16 @@ class SandboxManager:
         # 透传 Claude provider 配置。Settings 同时支持进程环境和 backend/.env，
         # 避免本地启动 gateway 时因 .env 未 export 而丢失凭据。
         provider_env = settings.claude_agent_env
-        if provider_env.get("ANTHROPIC_API_KEY") or provider_env.get("ANTHROPIC_AUTH_TOKEN"):
-            provider_env.pop("ANTHROPIC_API_KEY", None)
-            provider_env["ANTHROPIC_AUTH_TOKEN"] = provider_token(user_id)
-            provider_env["ANTHROPIC_BASE_URL"] = (
-                settings.EIDO_GATEWAY_INTERNAL_URL.rstrip("/") + "/api/v1/provider"
-            )
-        env.update(provider_env)
-        from app.services.claude.models import load_model_catalog
-
-        env["CLAUDE_MODEL_CATALOG_JSON"] = json.dumps(
-            load_model_catalog().sandbox(), ensure_ascii=False
+        provider_env.pop("ANTHROPIC_API_KEY", None)
+        provider_env["ANTHROPIC_AUTH_TOKEN"] = provider_token(user_id)
+        provider_env["ANTHROPIC_BASE_URL"] = (
+            settings.EIDO_GATEWAY_INTERNAL_URL.rstrip("/") + "/api/v1/provider"
         )
+        env.update(provider_env)
+        env["EIDO_MODEL_CONFIG_URL"] = (
+            settings.EIDO_GATEWAY_INTERNAL_URL.rstrip("/") + "/api/v1/models/runtime"
+        )
+        # No catalog snapshot: each turn reads fresh metadata from the gateway.
         env["CLAUDE_COMPACT_PERCENT"] = str(settings.CLAUDE_COMPACT_PERCENT)
         env["CLAUDE_SIMPLE_SYSTEM_PROMPT"] = str(settings.CLAUDE_SIMPLE_SYSTEM_PROMPT).lower()
         env["CLAUDE_DEFAULT_RUNTIME_MODE"] = settings.CLAUDE_DEFAULT_RUNTIME_MODE

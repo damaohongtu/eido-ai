@@ -344,4 +344,6 @@ def test_manager_user_env_shared_between_backends(k8s_manager):
     assert env["EIDO_API_URL"]  # gateway 内部地址
     assert env["EIDO_GATEWAY_SECRET"]
     assert env["EIDO_USER_TOKEN_SECRET"]
-    assert "CLAUDE_MODEL_CATALOG_JSON" in env
+    assert "CLAUDE_MODEL_CATALOG_JSON" not in env
+    assert env["EIDO_MODEL_CONFIG_URL"].endswith("/api/v1/models/runtime")
+    assert "ANTHROPIC_API_KEY" not in env

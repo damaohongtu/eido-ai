@@ -22,9 +22,18 @@ class ProviderSpec:
     api_key: str = field(default="", repr=False)
     auth_token: str = field(default="", repr=False)
     small_fast_model: str = ""
+    inherit_global: bool = True
 
     def apply(self, base_env: dict[str, str]) -> dict[str, str]:
         env = dict(base_env)
+        if not self.inherit_global:
+            for name in (
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_SMALL_FAST_MODEL",
+            ):
+                env.pop(name, None)
         if self.base_url:
             env["ANTHROPIC_BASE_URL"] = self.base_url.rstrip("/")
         if self.small_fast_model:
@@ -37,6 +46,7 @@ class ProviderSpec:
             env.pop("ANTHROPIC_API_KEY", None)
         return env
 
+
 @dataclass(frozen=True)
 class ModelSpec:
     id: str
@@ -44,14 +54,21 @@ class ModelSpec:
     model: str
     description: str = ""
     provider: ProviderSpec = field(default_factory=ProviderSpec, repr=False)
+    source: str = "platform"
+    revision: str = ""
 
     def public(self) -> dict[str, str]:
-        return {
+        value = {
             "id": self.id,
             "label": self.label,
             "model": self.model,
             "description": self.description,
         }
+        if self.source != "platform":
+            value["source"] = self.source
+        if self.revision:
+            value["revision"] = self.revision
+        return value
 
     def sandbox(self) -> dict:
         value: dict = self.public()
@@ -69,6 +86,8 @@ class ModelSpec:
             env["ANTHROPIC_BASE_URL"] = f"{relay_base}/{quote(self.id, safe='')}"
             if self.provider.small_fast_model:
                 env["ANTHROPIC_SMALL_FAST_MODEL"] = self.provider.small_fast_model
+            elif not self.provider.inherit_global:
+                env.pop("ANTHROPIC_SMALL_FAST_MODEL", None)
         env["ANTHROPIC_MODEL"] = self.model
         return env
 
@@ -173,7 +192,10 @@ def _provider_spec(value: object) -> ProviderSpec:
 
 
 def load_model_catalog() -> ModelCatalog:
-    raw = _raw_catalog()
+    return parse_model_catalog(_raw_catalog(), legacy_default=True)
+
+
+def parse_model_catalog(raw: dict, *, legacy_default: bool = False) -> ModelCatalog:
     version = raw.get("version", 1)
     if version != 1:
         raise ValueError(f"不支持的模型配置版本: {version}")
@@ -198,6 +220,8 @@ def load_model_catalog() -> ModelCatalog:
                 model=provider_model,
                 description=str(value.get("description") or "").strip(),
                 provider=_provider_spec(value.get("provider")),
+                source=str(value.get("source") or "platform"),
+                revision=str(value.get("revision") or ""),
             )
         )
     if not items:
@@ -207,9 +231,9 @@ def load_model_catalog() -> ModelCatalog:
     default = configured_default or items[0].id
     from app.core.config import settings
 
-    legacy_default = settings.ANTHROPIC_MODEL.strip()
-    if legacy_default:
-        match = next((item for item in items if item.model == legacy_default), None)
+    legacy_model = settings.ANTHROPIC_MODEL.strip() if legacy_default else ""
+    if legacy_model:
+        match = next((item for item in items if item.model == legacy_model), None)
         if match:
             default = match.id
     if default not in seen:

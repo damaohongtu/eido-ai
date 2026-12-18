@@ -200,6 +200,10 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: SecretStr = SecretStr("")
     ANTHROPIC_AUTH_TOKEN: SecretStr = SecretStr("")
     ANTHROPIC_MODEL: str = ""
+    EIDO_USER_MODELS_FILE: str = ""
+    EIDO_MODEL_CONFIG_URL: str = ""
+    # Exact host:port exceptions for personal providers on trusted private networks.
+    EIDO_MODEL_ALLOWED_HOSTS: str = ""
     CLAUDE_MODELS_FILE: str = ""
     # Gateway serializes the file-backed catalog into user containers.
     CLAUDE_MODEL_CATALOG_JSON: str = ""

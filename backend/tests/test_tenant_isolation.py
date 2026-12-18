@@ -31,6 +31,11 @@ def credentials(monkeypatch):
     monkeypatch.setattr(settings, "SESSION_SECRET_KEY", "session-master-unique-secret")
     monkeypatch.setattr(settings, "EIDO_USER_TOKEN_SECRET", "token-master-unique-secret")
     monkeypatch.setattr(settings, "EIDO_TRUST_GATEWAY", False)
+    monkeypatch.setattr(
+        settings,
+        "CLAUDE_MODEL_CATALOG_JSON",
+        '{"default":"test","models":[{"id":"test","model":"test-model"}]}',
+    )
 
 
 def test_tenant_cannot_mint_other_identity(credentials, monkeypatch):
@@ -138,6 +143,7 @@ async def test_provider_relay_hides_master_and_forwards_reset(credentials, monke
     async def handler(request):
         assert str(request.url) == "https://provider.example/anthropic/v1/messages?beta=true"
         assert request.headers["x-eido-api-key"] == "master-only"
+        assert "x-api-key" not in request.headers
         assert "authorization" not in request.headers
         assert "cookie" not in request.headers
         assert await request.aread() == b"{}"

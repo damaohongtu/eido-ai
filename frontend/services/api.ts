@@ -191,10 +191,38 @@ export function summaryToSession(s: PersistedSession): ChatSession {
 }
 
 export class ApiService {
-  async listModels(): Promise<{ default: string; models: Array<{ id: string; label: string; model: string; description: string }> }> {
+  async listModels(): Promise<{ default: string; models: Array<{ id: string; label: string; model: string; description: string; source?: 'platform' | 'assigned' | 'personal'; revision?: string }> }> {
     const response = await this._fetch(`${BACKEND_URL}/api/v1/chat/models`);
     if (!response.ok) throw new Error('无法加载模型列表');
     return response.json();
+  }
+
+  private async modelRequest(path: string, method = 'GET', body?: unknown): Promise<any> {
+    const response = await this._fetch(`${BACKEND_URL}/api/v1/models${path}`, {
+      method, headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '模型设置操作失败');
+    return result;
+  }
+
+  async getModelSettings(): Promise<import('../components/ModelSettingsModal').ModelSettings> {
+    return this.modelRequest('/settings');
+  }
+  async setDefaultModel(model: string | null): Promise<import('../components/ModelSettingsModal').ModelSettings> {
+    return this.modelRequest('/default', 'PUT', { model });
+  }
+  async savePersonalModel(data: any, id?: string): Promise<import('../components/ModelSettingsModal').ModelSettings> {
+    const body = Object.fromEntries(['label', 'model', 'description', 'base_url', 'api_key', 'auth_mode', 'small_fast_model', 'enabled'].map(key => [key, data[key]]));
+    const result = await this.modelRequest(id ? `/${encodeURIComponent(id)}` : '', id ? 'PUT' : 'POST', body);
+    return id ? result : result.settings;
+  }
+  async deletePersonalModel(id: string): Promise<import('../components/ModelSettingsModal').ModelSettings> {
+    return this.modelRequest(`/${encodeURIComponent(id)}`, 'DELETE');
+  }
+  async testModel(id: string): Promise<{ok: boolean; message: string}> {
+    return this.modelRequest(`/${encodeURIComponent(id)}/test`, 'POST');
   }
 
   private async _fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {

@@ -21,6 +21,7 @@ ENV/
 
 # Backend
 backend/.env
+backend/config/user-models.yaml
 backend/venv/
 backend/checkpoints/
 uploads/

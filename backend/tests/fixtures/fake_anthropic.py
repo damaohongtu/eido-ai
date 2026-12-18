@@ -18,7 +18,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raw = self.rfile.read(size)
         body = json.loads(raw)
-        if self.headers.get("x-eido-api-key") != "test-master-provider-key":
+        credential = self.headers.get("x-api-key") or self.headers.get("x-eido-api-key")
+        if credential != "test-master-provider-key":
             self.send_error(401)
             return
         if self.path.startswith("/v1/messages/count_tokens"):

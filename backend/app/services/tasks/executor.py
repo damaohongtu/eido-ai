@@ -86,8 +86,11 @@ async def create_task_conversation(task: dict) -> dict:
     else:
         from app.services.chat.session_store import get_chat_session_store
         from app.services.chat.session_workspace import get_session_workspace_manager
+        from app.services.model_settings import effective_catalog
 
-        session = get_chat_session_store().create_session(user_id, title=title)
+        session = get_chat_session_store().create_session(
+            user_id, title=title, model=effective_catalog(user_id).default
+        )
         get_session_workspace_manager().session_root(session["id"])
 
     logger.info(
@@ -172,6 +175,7 @@ async def _execute_agent_local(
 ) -> None:
     from app.services.chat.events import ChatStreamState
     from app.services.chat.execution_guard import get_chat_execution_guard
+    from app.services.chat.session_store import get_chat_session_store
     from app.services.claude.runtime import get_claude_runtime
 
     user_id = task["user_id"]
@@ -214,6 +218,7 @@ async def _execute_agent_local(
             payload_messages,
             user_id=user_id,
             session_id=session_id,
+            model=get_chat_session_store().get_session(user_id, session_id).get("model"),
         ):
             if not isinstance(event, dict):
                 continue

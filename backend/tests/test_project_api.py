@@ -73,6 +73,7 @@ class CapturingChatService:
         session_id: str | None = None,
         project_context: ProjectContext | None = None,
         project_id: str | None = None,
+        system_instructions: str = "",
         model: str | None = None,
         runtime_mode: str = "agent",
         stop=None,

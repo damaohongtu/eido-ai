@@ -1,0 +1,12 @@
+version: 1
+users:
+  test1:
+    default: work
+    models:
+      - id: work
+        label: 团队 GLM
+        model: glm-5.3
+        provider:
+          base_url: https://example.com/anthropic
+          api_key_env: GLM_API_KEY
+          small_fast_model: glm-5.3
